@@ -1,0 +1,55 @@
+[gd_scene load_steps=7 format=3]
+
+[ext_resource type="Script" path="res://scripts/world/voxel_world.gd" id="1_world"]
+[ext_resource type="Script" path="res://scripts/camera/voxel_game_camera.gd" id="2_camera"]
+[ext_resource type="Script" path="res://scripts/world/cutaway_controller.gd" id="3_cutaway"]
+[ext_resource type="Script" path="res://scripts/tools/voxel_dig_tool.gd" id="4_dig_tool"]
+[ext_resource type="Script" path="res://scripts/ui/voxel_hud.gd" id="5_voxel_hud"]
+[ext_resource type="Script" path="res://scripts/world/dummy_mannequin.gd" id="6_dummy"]
+
+[node name="VoxelWorld" type="Node3D"]
+script = ExtResource("1_world")
+
+[node name="VoxelGameCamera" type="Camera3D" parent="."]
+current = true
+projection = 1
+size = 28.0
+script = ExtResource("2_camera")
+target = Vector2(12.5, 27.5)
+view_size = 28.0
+distance = 60.0
+pitch_deg = 30.0
+
+[node name="VoxelViewer" type="VoxelViewer" parent="VoxelGameCamera"]
+view_distance = 400
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.90630776, -0.21130916, -0.36599815, 0, -0.8660254, 0.50000006, -0.42261827, -0.45315394, -0.7848855, 32, 40, -10)
+shadow_enabled = true
+
+[node name="OmniLight3D" type="OmniLight3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 12.5, 27.5, 1)
+light_color = Color(1, 0.85, 0.6, 1)
+omni_range = 10.0
+
+[node name="CutawayController" type="Node" parent="."]
+script = ExtResource("3_cutaway")
+z_cut = 0.5
+
+[node name="VoxelDigTool" type="Node" parent="."]
+script = ExtResource("4_dig_tool")
+dig_radius = 2.0
+dig_shape = 0
+
+[node name="VoxelHUD" type="CanvasLayer" parent="."]
+script = ExtResource("5_voxel_hud")
+
+[node name="DummyMannequin1" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 9, 24, 0.75)
+script = ExtResource("6_dummy")
+body_color = Color(1, 0.42, 0.08, 1)
+
+[node name="DummyMannequin2" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 15, 24, 0.75)
+script = ExtResource("6_dummy")
+body_color = Color(0.05, 0.85, 0.95, 1)
