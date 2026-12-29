@@ -1,0 +1,35 @@
+[gd_scene load_steps=5 format=3]
+
+[ext_resource type="Script" path="res://scripts/terrain/terrain_world.gd" id="1_terrain"]
+[ext_resource type="Script" path="res://scripts/camera/game_camera.gd" id="2_camera"]
+[ext_resource type="Script" path="res://scripts/test/walk_test_body.gd" id="3_body"]
+
+[sub_resource type="CapsuleShape3D" id="CapsuleShape3D_body"]
+radius = 0.4
+height = 1.8
+
+[node name="TerrainDemo" type="Node3D"]
+
+[node name="TerrainWorld" type="Node3D" parent="."]
+script = ExtResource("1_terrain")
+
+[node name="GameCamera" type="Camera3D" parent="."]
+current = true
+script = ExtResource("2_camera")
+
+[node name="SunLight" type="DirectionalLight3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.766044, 0.642788, 0, -0.642788, 0.766044, 0, 0, 0)
+shadow_enabled = true
+light_energy = 1.1
+
+[node name="TunnelLight" type="OmniLight3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 16, 8, 16)
+light_color = Color(1, 0.85, 0.6, 1)
+omni_range = 8.0
+
+[node name="WalkTestBody" type="CharacterBody3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 16, 17.2, 4)
+script = ExtResource("3_body")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="WalkTestBody"]
+shape = SubResource("CapsuleShape3D_body")

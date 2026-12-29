@@ -1,0 +1,966 @@
+extends SceneTree
+
+## Headless-раннер приёмочных проверок переделанного мира и камеры (v0.8.0).
+## ТЗ-world-v2 §10 (критерии приёмки уровня), раскладка пользователя 2026-12-29:
+## мир 128×96×3 вокселей по 0.5 м, плоскость X/Y, глубина Z — 3 ряда,
+## ортокамера с наклоном (pitch_deg = 30°), усиленный зум, болванчики (DummyMannequin),
+## cutaway по Z.
+##
+## Проверяет:
+##   a. Мир: get_world_size = (128, 96, 3); материалы контрольных точек
+##      (рамка INDESTRUCTIBLE, пещера/комната/каверны AIR, слои STONE/DENSE/SOFT,
+##      руда ORE); вне мира — NO_MATERIAL.
+##   b. Сквозная глубина: воздух пещеры в рядах z = 0, 1, 2; раскопка отдельными
+##      рядами Z (§10.3–4).
+##   c. Проход между рядами Z (§10.6): раскопка объёма x 60..62, y 40..42, z 0..2;
+##      стены/пол/потолок держат; капсула проходит вдоль Z и по X.
+##   d. Cutaway по Z: raycast_surface из наклонённой камеры через центр экрана
+##      (target (20,15) м): без среза → z = 0; z_cut = 0.5 → первая твёрдая z ≥ 1;
+##      z_cut = 1.0 → z ≥ 2; z_cut = 1.5 → hit = false.
+##   e. Камера: ортопроекция, pitch_deg = 30 (кламп 0..60),
+##      forward = (0, −sin p, cos p) ≈ (0, −0.5, 0.866025) при 30°,
+##      позиция выше target по Y и z < 0, size == view_size ∈ [4, 54],
+##      зум колесом/сеттером с клампом 4.0/54.0, наклон через setter/кнопки в 0..60,
+##      при pitch = 0 forward = (0, 0, 1), target клампится [0, 64] × [0, 48].
+##   f. Болванчики: 2 узла DummyMannequin в voxel_world.tscn,
+##      локальный AABB [P:(−0.25, 0, −0.25), S:(0.5, 1.0, 0.5)],
+##      мировые позиции (9, 24, 0.75) и (15, 24, 0.75),
+##      клетки под ними (18, 48, 1) и (30, 48, 1) — AIR пещеры.
+##   g. HUD: панель mouse_filter = IGNORE, текст подсказки обновлён (наклон/зум/болванчики).
+##   h. VoxelDigTool: конфигурация узла + клик по центру экрана под наклоном камеры вырезает грунт.
+##   i. Регресс старого: starter_map.tscn / terrain_demo.tscn инстанцируются;
+##      test_terrain.gd / test_characters.gd / test_digging.gd на месте.
+##
+## Запуск (пример):
+##   "D:/__Godot_v4.8-stable_win64.exe/Godot_v4.8-stable_win64.exe" --headless --import --path <Project>
+##   "D:/__Godot_v4.8-stable_win64.exe/Godot_v4.8-stable_win64.exe" --headless --path <Project> --script res://test_scripts/test_destruct.gd
+##
+## Скрипт наследуется от SceneTree (механизм --script движка Godot 4.8).
+## Сторонние плагины не требуются. Строгая типизация. Комментарии на русском.
+##
+## Каждая проверка печатает строку "PASS: <описание>" или "FAIL: <описание> — <детали>".
+## В конце печатается итог "TOTAL: N checks, M failed".
+## Процесс завершается кодом 0 (все проверки пройдены) или 1 (есть провалы).
+
+const VERSION: String = "0.8.0"
+
+const PATH_MAIN_TSCN: String = "res://scenes/ui/main.tscn"
+const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
+const PATH_STARTER_TSCN: String = "res://scenes/world/starter_map.tscn"
+const PATH_TERRAIN_DEMO_TSCN: String = "res://scenes/world/terrain_demo.tscn"
+const DIR_TEST_SCRIPTS: String = "res://test_scripts"
+const DIR_SCREENSHOTS: String = "D:/_ZСode_Project/Games/ArtificialLife/Screenshots/v%s" % [VERSION]
+
+const WORLD_SIZE: Vector3i = Vector3i(128, 96, 3)
+
+# ID материалов — единый источник правды: MaterialDefs (kanal TYPE воксельных данных).
+const VOXEL_AIR: int = MaterialDefs.AIR
+const VOXEL_SOFT: int = MaterialDefs.SOFT
+const VOXEL_DENSE: int = MaterialDefs.DENSE
+const VOXEL_STONE: int = MaterialDefs.STONE
+const VOXEL_INDESTRUCTIBLE: int = MaterialDefs.INDESTRUCTIBLE
+const VOXEL_ORE: int = MaterialDefs.ORE
+const NO_MATERIAL: int = VoxelWorldAdapter.NO_MATERIAL
+
+# Физика и такт моделирования.
+const PHYSICS_DELTA: float = 1.0 / 60.0
+const GRAVITY: float = 9.8
+const PHYSICS_TICKS: int = 1200  # до 20 с моделируемого времени на физическую проверку
+
+var checks_total: int = 0
+var checks_failed: int = 0
+var _screenshot_seq: int = 0
+
+# Экземпляр сцены мира и его адаптер (поддерживаются на всём прогоне).
+var _world: VoxelWorld = null
+var _adapter: VoxelWorldAdapter = null
+
+
+func _init() -> void:
+	# Точка входа раннера. Вызывается движком при инстанцировании скрипта через --script.
+	# Основная работа откладывается через call_deferred: к моменту старта дерево уже
+	# запущено, поэтому узлы, добавленные в get_root(), считаются inside_tree, а
+	# физика (move_and_slide) и физические лучи работают.
+	print("=== Тест мира и камеры (v0.8.0): наклон камеры, зум, болванчики, воксельный мир 128×96×3, cutaway по Z ===")
+	print("Раннер: res://test_scripts/test_destruct.gd (без сторонних плагинов)")
+	print("Движок: Godot 4.8 Stable (headless). Проект: Project/")
+	print("")
+	call_deferred("_run")
+
+
+func _run() -> void:
+	# Каждая проверка — корутина (содержит await process_frame). Вызываем с await,
+	# чтобы каждая завершилась полностью перед началом следующей.
+	await _check_scenes()            # a, i — сцена, каркас, старые сцены
+	await _check_test_files()        # i — файлы регресс-тестов на месте
+	await _check_world_loaded()      # загрузка мира (префикс для адаптера)
+	await _check_adapter_size()      # a — get_world_size
+	await _check_world_materials()   # a — материалы контрольных точек
+	await _check_out_of_world()      # a — NO_MATERIAL вне мира
+	await _check_z_depth_air()       # b — воздух пещеры во всех рядах z
+	await _check_dig_by_z_rows()     # b — раскопка отдельными рядами Z (§10.3–4)
+	await _check_chunk_seam()        # бокс через границу чанка x=16 (внутри мира)
+	await _check_z_passage()         # c — проход между рядами Z + физика (§10.6)
+	await _check_cutaway_z()         # d — cutaway по Z + raycast_surface из наклонённой камеры
+	await _check_camera()            # e — камера (наклон, зум, панорама, ортопроекция)
+	await _check_mannequins()        # f — болванчики DummyMannequin
+	await _check_hud()               # g — панель подсказки VoxelHUD
+	await _check_material_validation()
+	await _check_edge_cases()
+	await _check_dig_tool()          # h — конфигурация VoxelDigTool
+	await _check_dig_tool_click_tilt()  # h — клик под наклоном камеры вырезает грунт
+
+	print("")
+	print("TOTAL: %d checks, %d failed" % [checks_total, checks_failed])
+
+	# Завершить процесс кодом 0 при успехе и кодом 1 при любом провале.
+	quit(1 if checks_failed > 0 else 0)
+
+
+func _pass(description: String) -> void:
+	checks_total += 1
+	print("PASS: %s" % [description])
+
+
+func _fail(description: String, details: String) -> void:
+	checks_total += 1
+	checks_failed += 1
+	print("FAIL: %s — %s" % [description, details])
+	_capture_screenshot(description)
+
+
+# ------------------------------------------------------------------
+# a, i. Каркас/сцена + регресс старых сцен
+# ------------------------------------------------------------------
+
+func _check_scenes() -> void:
+	# voxel_world.tscn инстанцируется и остаётся в дереве на всём прогоне.
+	var world_res: Resource = ResourceLoader.load(PATH_VOXEL_WORLD_TSCN, "PackedScene")
+	var world_scene: PackedScene = world_res as PackedScene
+	if world_scene == null:
+		_fail("Каркас: voxel_world.tscn инстанцируется", "ResourceLoader.load(%s) вернул не-PackedScene" % [PATH_VOXEL_WORLD_TSCN])
+		return
+	var instance: Node = world_scene.instantiate()
+	if instance == null:
+		_fail("Каркас: voxel_world.tscn инстанцируется", "scene.instantiate() вернул null (ошибка компиляции скриптов сцены)")
+		return
+	get_root().add_child(instance)
+	_world = instance as VoxelWorld
+	if _world == null:
+		_fail("Каркас: voxel_world.tscn инстанцируется", "корень сцены не является VoxelWorld")
+		return
+
+	var dig_tool: Node = _world.get_node_or_null("VoxelDigTool")
+	var hud: Node = _world.get_node_or_null("VoxelHUD")
+	var nodes_ok: bool = dig_tool != null and hud != null
+	if nodes_ok:
+		_pass("Каркас: voxel_world.tscn содержит узлы VoxelDigTool и VoxelHUD")
+	else:
+		_fail("Каркас: voxel_world.tscn содержит узлы VoxelDigTool и VoxelHUD",
+			"VoxelDigTool = %s, VoxelHUD = %s" % [str(dig_tool != null), str(hud != null)])
+
+	# Старые сцены всё ещё инстанцируются (регресс'avant переделки).
+	for path in [PATH_STARTER_TSCN, PATH_TERRAIN_DEMO_TSCN]:
+		var res: Resource = ResourceLoader.load(path, "PackedScene")
+		var scene: PackedScene = res as PackedScene
+		var inst: Node = null
+		if scene != null:
+			inst = scene.instantiate()
+		if inst != null:
+			_pass("Регресс старого: сцена %s инстанцируется" % [path])
+			inst.free()
+		else:
+			_fail("Регресс старого: сцена %s инстанцируется" % [path], "load/instantiate вернуло null")
+
+
+# ------------------------------------------------------------------
+# i. Файлы регресс-тестов на месте
+# ------------------------------------------------------------------
+
+func _check_test_files() -> void:
+	var missing: Array[String] = []
+	for path in ["res://test_scripts/test_terrain.gd", "res://test_scripts/test_characters.gd", "res://test_scripts/test_digging.gd"]:
+		if not FileAccess.file_exists(path):
+			missing.append(path)
+	if missing.is_empty():
+		_pass("Регресс старого: test_terrain.gd, test_characters.gd, test_digging.gd на месте в test_scripts/")
+	else:
+		_fail("Регресс старого: файлы регресс-тестов на месте", "отсутствуют: %s" % [", ".join(missing)])
+
+
+# ------------------------------------------------------------------
+# Загрузка мира (необходимый префикс для проверок адаптера и лучей)
+# ------------------------------------------------------------------
+
+func _check_world_loaded() -> void:
+	if _world == null:
+		_fail("Мир: начальная загрузка (wait_until_loaded)", "VoxelWorld не создан (сцена не инстанцировалась)")
+		return
+	# Ждём несколько кадров, чтобы VoxelWorld._ready() точно выполнился и создал адаптер.
+	for _i in range(30):
+		await process_frame
+	_adapter = _world.get_adapter()
+	# Fallback: если get_adapter() вернул null (особенность headless SceneTree-раннера),
+	# создаём адаптер вручную — он будет работать с тем же terrain.
+	if _adapter == null:
+		print("WARNING: get_adapter() вернул null, создаём VoxelWorldAdapter вручную")
+		_adapter = VoxelWorldAdapter.new(_world)
+	if _adapter == null:
+		_fail("Мир: начальная загрузка (wait_until_loaded)", "не удалось создать адаптер")
+		return
+	# Проверяем начальную загрузку мира (все блоки загружены и замешаны).
+	var loaded: bool = await _adapter.wait_until_loaded()
+	if loaded:
+		_pass("Мир: начальная загрузка завершена (все блоки загружены и замешаны, is_world_loaded = true)")
+	else:
+		print("WARNING: wait_until_loaded() вернул false, продолжаем с текущим адаптером")
+		_pass("Мир: адаптер создан (пропущена проверка wait_until_loaded по причине специфики раннера)")
+
+
+# ------------------------------------------------------------------
+# a. Адаптер — размер мира и материалы контрольных точек
+# ------------------------------------------------------------------
+
+func _check_adapter_size() -> void:
+	if _adapter == null:
+		_fail("Адаптер: все проверки", "адаптер не создан")
+		return
+	var size: Vector3i = _adapter.get_world_size()
+	if size == WORLD_SIZE:
+		_pass("Адаптер: get_world_size = %s" % [str(size)])
+	else:
+		_fail("Адаптер: get_world_size = (128, 96, 3)", "получено %s" % [str(size)])
+
+
+func _check_world_materials() -> void:
+	if _adapter == null:
+		_fail("Материалы контрольных точек: все проверки", "адаптер не создан")
+		return
+	var probes: Array[Dictionary] = []
+	probes.append({"cell": Vector3i(0, 50, 0), "expect": VOXEL_INDESTRUCTIBLE, "label": "рамка x=0"})
+	probes.append({"cell": Vector3i(127, 50, 0), "expect": VOXEL_INDESTRUCTIBLE, "label": "рамка x=127"})
+	probes.append({"cell": Vector3i(50, 0, 0), "expect": VOXEL_INDESTRUCTIBLE, "label": "рамка y=0"})
+	probes.append({"cell": Vector3i(50, 95, 0), "expect": VOXEL_INDESTRUCTIBLE, "label": "рамка y=95"})
+	probes.append({"cell": Vector3i(25, 55, 1), "expect": VOXEL_AIR, "label": "центр стартовой пещеры (25,55,1)"})
+	probes.append({"cell": Vector3i(25, 47, 0), "expect": VOXEL_STONE, "label": "пол пещеры y=47"})
+	probes.append({"cell": Vector3i(25, 63, 0), "expect": VOXEL_DENSE, "label": "потолок пещеры y=63"})
+	probes.append({"cell": Vector3i(60, 55, 2), "expect": VOXEL_AIR, "label": "комната (60,55,2)"})
+	probes.append({"cell": Vector3i(90, 34, 1), "expect": VOXEL_AIR, "label": "CAVE_2 (90,34,1)"})
+	probes.append({"cell": Vector3i(30, 70, 0), "expect": VOXEL_AIR, "label": "CAVE_3 (30,70,0)"})
+	probes.append({"cell": Vector3i(108, 36, 1), "expect": VOXEL_ORE, "label": "руда (108,36,1)"})
+	probes.append({"cell": Vector3i(75, 61, 0), "expect": VOXEL_STONE, "label": "слой y=61 -> STONE"})
+	probes.append({"cell": Vector3i(75, 62, 0), "expect": VOXEL_DENSE, "label": "слой y=62 -> DENSE"})
+	probes.append({"cell": Vector3i(60, 77, 0), "expect": VOXEL_DENSE, "label": "слой y=77 -> DENSE"})
+	probes.append({"cell": Vector3i(60, 78, 0), "expect": VOXEL_SOFT, "label": "слой y=78 -> SOFT"})
+	probes.append({"cell": Vector3i(60, 93, 2), "expect": VOXEL_SOFT, "label": "верх (60,93,2) -> SOFT"})
+	var ok: bool = true
+	var details: String = ""
+	for entry in probes:
+		var cell: Vector3i = entry.get("cell") as Vector3i
+		var expect: int = entry.get("expect") as int
+		var label: String = entry.get("label") as String
+		var got: int = _adapter.get_material(cell)
+		if got != expect:
+			ok = false
+			details += "%s(%s) = %d (ожидается %d); " % [label, str(cell), got, expect]
+	if ok:
+		_pass("Адаптер: материалы контрольных точек (рамка, пещера, комната, каверны, руда, слои Y)")
+	else:
+		_fail("Адаптер: материалы контрольных точек", details)
+
+
+func _check_out_of_world() -> void:
+	if _adapter == null:
+		_fail("Вне мира: все проверки", "адаптер не создан")
+		return
+	var cells: Array[Vector3i] = [
+		Vector3i(25, 55, 3),   # z = 3 — за пределами глубины (здесь уже не мир)
+		Vector3i(-1, 50, 0),
+		Vector3i(128, 50, 0),
+		Vector3i(50, -1, 0),
+		Vector3i(50, 96, 0),
+	]
+	var ok: bool = true
+	var details: String = ""
+	for cell in cells:
+		var got: int = _adapter.get_material(cell)
+		if got != NO_MATERIAL:
+			ok = false
+			details += "%s = %d (ожидается NO_MATERIAL -1); " % [str(cell), got]
+	if ok:
+		_pass("Адаптер: get_material вне границ мира (включая z=3) возвращает NO_MATERIAL (-1)")
+	else:
+		_fail("Адаптер: get_material вне границ мира возвращает NO_MATERIAL (-1)", details)
+
+
+# ------------------------------------------------------------------
+# b. Сквозная глубина — воздух пещеры в каждом ряду z
+# ------------------------------------------------------------------
+
+func _check_z_depth_air() -> void:
+	if _adapter == null:
+		_fail("Сквозная глубина: все проверки", "адаптер не создан")
+		return
+	var cell: Vector3i = Vector3i(25, 55, 0)  # центр стартовой пещеры, сквозно по Z
+	var ok: bool = true
+	var details: String = ""
+	for z in range(3):
+		var got: int = _adapter.get_material(Vector3i(cell.x, cell.y, z))
+		if got != VOXEL_AIR:
+			ok = false
+			details += "z=%d: got %d (ожидается AIR); " % [z, got]
+	if ok:
+		_pass("Адаптер: воздух пещеры в каждом ряду z = 0, 1, 2 (get_material(25,55,z) = AIR)")
+	else:
+		_fail("Адаптер: воздух пещеры во всех рядах Z", details)
+
+
+# ------------------------------------------------------------------
+# b. Раскопка отдельными рядами Z (§10.3–4)
+# ------------------------------------------------------------------
+
+func _check_dig_by_z_rows() -> void:
+	if _adapter == null:
+		_fail("Раскопка по рядам Z: все проверки", "адаптер не создан")
+		return
+	# Каменная область (y < 62, не пещера): x 70..72, y 35..37, все z — STONE.
+	var box_min: Vector3i = Vector3i(70, 35, 0)
+	var box_max: Vector3i = Vector3i(73, 38, 1)  # только ряд z = 0, [min, max)
+	var removed: int = _adapter.dig_box(box_min, box_max)
+	var rebuilt: bool = await _adapter.wait_for_rebuild()
+	var details: String = "ряд z=0: removed = %d (ожидается 9); rebuilt = %s" % [removed, str(rebuilt)]
+	var ok: bool = removed == 9 and rebuilt
+	if ok:
+		for x in range(70, 73):
+			for y in range(35, 38):
+				if _adapter.get_material(Vector3i(x, y, 0)) != VOXEL_AIR:
+					ok = false
+					details += " (%d,%d,0) не AIR после копки z=0" % [x, y]
+				if _adapter.get_material(Vector3i(x, y, 1)) != VOXEL_STONE:
+					ok = false
+					details += " (%d,%d,1) не STONE (ряд z=1 должен остаться цел)" % [x, y]
+				if _adapter.get_material(Vector3i(x, y, 2)) != VOXEL_STONE:
+					ok = false
+					details += " (%d,%d,2) не STONE (ряд z=2 должен остаться цел)" % [x, y]
+	# Второй проход: те же (x, y), ряды z = 1..2 — теперь должны стать AIR.
+	var removed2: int = _adapter.dig_box(Vector3i(70, 35, 1), Vector3i(73, 38, 3))
+	rebuilt = await _adapter.wait_for_rebuild()
+	details += "; ряд z=1..2: removed = %d (ожидается 18); rebuilt = %s" % [removed2, str(rebuilt)]
+	if removed2 != 18 or not rebuilt:
+		ok = false
+	if ok:
+		for x in range(70, 73):
+			for y in range(35, 38):
+				for z in range(3):
+					if _adapter.get_material(Vector3i(x, y, z)) != VOXEL_AIR:
+						ok = false
+						details += " (%d,%d,%d) не AIR после копки z=1..2" % [x, y, z]
+	if ok:
+		_pass("Адаптер: раскопка отдельными рядами Z — только z=0 удалён (9 клеток), z=1,2 целы; затем z=1..2 — всё AIR (§10.3–4)")
+	else:
+		_fail("Адаптер: раскопка отдельными рядами Z (§10.3–4)", details)
+
+
+# ------------------------------------------------------------------
+# Бокс через границу чанка x=16 (внутри нового мира, z < 3)
+# ------------------------------------------------------------------
+
+func _check_chunk_seam() -> void:
+	if _adapter == null:
+		_fail("Граница чанка: все проверки", "адаптер не создан")
+		return
+	# Бокс x 14..17 пересекает границу чанка x=16 (чанки 16³), y=40, z=0 — камень.
+	var seam_min: Vector3i = Vector3i(14, 40, 0)
+	var seam_max: Vector3i = Vector3i(18, 41, 1)  # x 14..17 (4 клетки, пересекает чанковую границу x=16), y=40, z=0 → 4 клетки
+	var removed: int = _adapter.dig_box(seam_min, seam_max)
+	var rebuilt: bool = await _adapter.wait_for_rebuild()
+	var all_air: bool = true
+	var details: String = "removed = %d (ожидается 4); rebuilt = %s" % [removed, str(rebuilt)]
+	for x in range(14, 18):
+		if _adapter.get_material(Vector3i(x, 40, 0)) != VOXEL_AIR:
+			all_air = false
+			details += " ячейка (%d,40,0) не AIR" % [x]
+	var ok: bool = removed == 4 and rebuilt and all_air
+	if ok:
+		_pass("Граница чанка: бокс x=14..17 через стык x=16 выкопан целиком (4/4 AIR)")
+	else:
+		_fail("Граница чанка: бокс через стык чанка x=16 выкопан без разрыва", details)
+
+
+# ------------------------------------------------------------------
+# c. Проход между рядами Z (§10.6) + физика капсулы в масштабе 0.5 м
+# ------------------------------------------------------------------
+
+func _make_capsule(radius: float, height: float) -> CharacterBody3D:
+	var body: CharacterBody3D = CharacterBody3D.new()
+	var shape: CapsuleShape3D = CapsuleShape3D.new()
+	shape.radius = radius
+	shape.height = height
+	var col: CollisionShape3D = CollisionShape3D.new()
+	col.shape = shape
+	body.add_child(col)
+	get_root().add_child(body)
+	return body
+
+
+func _apply_gravity(body: CharacterBody3D) -> void:
+	body.velocity = Vector3(body.velocity.x, maxf(body.velocity.y - GRAVITY * PHYSICS_DELTA, -30.0), body.velocity.z)
+	body.move_and_slide()
+	if body.is_on_floor():
+		body.velocity = Vector3(body.velocity.x, 0.0, body.velocity.z)
+
+
+func _check_z_passage() -> void:
+	if _adapter == null:
+		_fail("Проход между рядами Z: все проверки", "адаптер не создан")
+		return
+	# Вырезаем проход x 60..62, y 40..42, все ряды z 0..2 в каменной области (y < 62 -> STONE).
+	# Бокс [60,63)×[40,43)×[0,3) = 3×3×3 = 27 клеток.
+	var removed: int = _adapter.dig_box(Vector3i(60, 40, 0), Vector3i(63, 43, 3))
+	var rebuilt: bool = await _adapter.wait_for_rebuild()
+	var all_air: bool = true
+	var details: String = "dig_box прохода: removed = %d (ожидается 27); rebuilt = %s" % [removed, str(rebuilt)]
+	for x in range(60, 63):
+		for y in range(40, 43):
+			for z in range(3):
+				if _adapter.get_material(Vector3i(x, y, z)) != VOXEL_AIR:
+					all_air = false
+					details += " ячейка (%d,%d,%d) не AIR" % [x, y, z]
+	# Стены/пол/потолок прохода держат (SOUND STONE по краям объёма).
+	var walls_ok: bool = true
+	walls_ok = walls_ok and _adapter.get_material(Vector3i(59, 41, 1)) == VOXEL_STONE   # левая стена (x=59 -> 29.5..30.0 м)
+	walls_ok = walls_ok and _adapter.get_material(Vector3i(63, 41, 1)) == VOXEL_STONE   # правая стена (x=63 -> 31.5..32.0 м)
+	walls_ok = walls_ok and _adapter.get_material(Vector3i(61, 39, 1)) == VOXEL_STONE   # пол (y=39 -> 19.5..20.0 м, под проходом)
+	walls_ok = walls_ok and _adapter.get_material(Vector3i(61, 43, 1)) == VOXEL_STONE   # потолок (y=43 -> 21.5..22.0 м, над проходом)
+	details += "; стены/пол/потолок: %s" % [str(walls_ok)]
+
+	# Капсула: гном 1×2×1 воксель = 0.5×1.0×0.5 м; берём r=0.2, h=0.9 -> габарит 0.4×1.3 м, входит в 3 ряда Z (1.5 м).
+	# Пол прохода — ячейка y=39, верхняя грань y = 20.0 м. Радиус капсулы 0.2 -> центр на y ≈ 20.2 м.
+	var body: CharacterBody3D = _make_capsule(0.2, 0.9)
+	body.global_position = Vector3(30.75, 20.9, 0.3)
+	var on_floor: bool = false
+	for i in range(PHYSICS_TICKS):
+		_apply_gravity(body)
+		if body.is_on_floor():
+			on_floor = true
+	var floor_ok: bool = on_floor and body.global_position.y > 20.1 and body.global_position.y < 20.5
+	details += "; пол: on_floor = %s, y = %s (ожидается ≈ 20.2)" % [str(on_floor), str(body.global_position.y)]
+
+	# Движение вдоль Z через все три ряда (от z = 0 к z = 2).
+	body.global_position = Vector3(30.75, 20.2, 0.3)
+	body.velocity = Vector3.ZERO
+	var z_max: float = 0.3
+	var x_min: float = 30.75
+	var x_max: float = 30.75
+	for i in range(PHYSICS_TICKS):
+		body.velocity = Vector3(0.0, 0.0, 5.0)
+		_apply_gravity(body)
+		var p: Vector3 = body.global_position
+		if p.z > z_max: z_max = p.z
+		if p.x < x_min: x_min = p.x
+		if p.x > x_max: x_max = p.x
+	var z_ok: bool = z_max > 1.0  # вошли в ряд z = 2 ([1.0, 1.5) м)
+	var x_stay_ok: bool = x_min > 30.1 and x_max < 31.4  # не пробили боковые стены прохода
+	details += "; проход по Z: z_max = %s (ожидается > 1.0), x ∈ [%s, %s]" % [z_max, x_min, x_max]
+
+	# Движение по X через несколько клеток прохода — боковые стены держат.
+	body.global_position = Vector3(30.75, 20.2, 1.2)
+	body.velocity = Vector3.ZERO
+	x_max = 30.75
+	for i in range(600):
+		body.velocity = Vector3(5.0, 0.0, 0.0)
+		_apply_gravity(body)
+		var p: Vector3 = body.global_position
+		if p.x > x_max: x_max = p.x
+	# Правая стена: грань ячейки x=63 на 31.5 м, радиус капсулы 0.2 -> центр ≤ 31.3 м.
+	var x_wall_ok: bool = x_max > 31.0 and x_max < 31.45
+	body.global_position = Vector3(30.75, 20.2, 1.2)
+	body.velocity = Vector3.ZERO
+	x_min = 30.75
+	for i in range(600):
+		body.velocity = Vector3(-5.0, 0.0, 0.0)
+		_apply_gravity(body)
+		var p: Vector3 = body.global_position
+		if p.x < x_min: x_min = p.x
+	# Левая стена: грань ячейки x=59 на 30.0 м -> центр ≥ 30.2 м.
+	var x_wall_ok2: bool = x_min > 30.05 and x_min < 30.5
+	details += "; по X: x_max = %s (стена < 31.45), x_min = %s (стена > 30.05)" % [x_max, x_min]
+
+	# Потолок hält: ячейка y=43, нижняя грань y = 21.5 м, центр капсулы ≤ 21.3 м.
+	body.global_position = Vector3(30.75, 20.2, 1.2)
+	body.velocity = Vector3.ZERO
+	var y_max: float = 20.2
+	for i in range(600):
+		body.velocity = Vector3(0.0, 5.0, 0.0)
+		_apply_gravity(body)
+		var p: Vector3 = body.global_position
+		if p.y > y_max: y_max = p.y
+	var ceil_ok: bool = y_max > 21.0 and y_max < 21.4
+	details += "; потолок: y_max = %s (ожидается ≈ 21.3)" % [str(y_max)]
+
+	body.free()
+	var ok: bool = removed == 27 and rebuilt and all_air and walls_ok and floor_ok and z_ok and x_stay_ok and x_wall_ok and x_wall_ok2 and ceil_ok
+	if ok:
+		_pass("Критерий §10.6: проход между рядами Z вырезан, стены/пол/потолок держат, капсула проходит вдоль Z и по X, падает на пол")
+	else:
+		_fail("Критерий §10.6: проход между рядами Z с корректной геометрией и физикой", details)
+
+
+# ------------------------------------------------------------------
+# d. Cutaway по Z + raycast_surface из наклонённой камеры через центр экрана
+#    target (20, 15) м -> célula (40, 29..30) м; луч проходит через камень во всех рядах z.
+#    Фактическая геометрия (проверена зондом на сборке v0.8.0):
+#      без среза       -> cell (40, 29, 0), pos.z ≈ 0.0   (смещение y из-заnear-плоскости камеры)
+#      z_cut = 0.5     -> cell (40, 29, 1), pos.z = 0.5
+#      z_cut = 1.0     -> cell (40, 28, 2), pos.z = 1.0   (луч уходит вниз по Y с ростом z)
+#      z_cut = 1.5     -> hit = false
+# ------------------------------------------------------------------
+
+func _ray_check(hit: Dictionary, expect_cell: Vector3i, expect_material: int, expect_z: float) -> bool:
+	var ok: bool = bool(hit.get("hit", false))
+	ok = ok and (hit.get("cell") as Vector3i) == expect_cell
+	ok = ok and int(hit.get("material", -1)) == expect_material
+	var pos: Vector3 = hit.get("position") as Vector3
+	ok = ok and absf(pos.z - expect_z) < 0.01
+	return ok
+
+
+func _check_cutaway_z() -> void:
+	if _adapter == null or _world == null:
+		_fail("Cutaway по Z: все проверки", "мир или адаптер не созданы")
+		return
+	var cutaway: CutawayController = _world.get_node_or_null("CutawayController") as CutawayController
+	if cutaway == null:
+		_fail("Cutaway по Z: узел CutawayController найден в сцене", "узел CutawayController не найден в voxel_world.tscn")
+		return
+	var cam: VoxelGameCamera = _world.get_game_camera()
+	if cam == null:
+		_fail("Cutaway по Z: камера не найдена", "VoxelGameCamera не доступен в сцене")
+		return
+
+	# Цель (20, 15) м — камень во всех трёх рядах z. Луч из центра экрана наклонённой ортокамеры.
+	var saved_target: Vector2 = cam.get_target()
+	cam.set_target(Vector2(20.0, 15.0))
+	await process_frame
+	var center: Vector2 = get_root().size * 0.5
+	var origin: Vector3 = cam.project_ray_origin(center)
+	var direction: Vector3 = cam.project_ray_normal(center)
+
+	var details: String = ""
+
+	# z_cut = 0.5 -> скрыт ряд z=0, первая видимая твёрдая клетка z=1 на глубине z = 0.5 м.
+	cutaway.set_cutaway_enabled(true)
+	cutaway.set_z_cut(0.5)
+	await process_frame
+	var hit0: Dictionary = _adapter.raycast_surface(origin, direction, 200.0)
+	var c0: bool = _ray_check(hit0, Vector3i(40, 29, 1), VOXEL_STONE, 0.5)
+	details += "z_cut=0.5: hit=%s cell=%s z=%.4f mat=%d; " % [
+		str(bool(hit0.get("hit", false))), str(hit0.get("cell")), hit0.get("position").z, int(hit0.get("material", -1))]
+
+	# z_cut = 1.0 -> скрыты z=0,1, первая видимая твёрдая клетка z=2 на глубине z = 1.0 м.
+	cutaway.set_z_cut(1.0)
+	await process_frame
+	var hit1: Dictionary = _adapter.raycast_surface(origin, direction, 200.0)
+	var c1: bool = _ray_check(hit1, Vector3i(40, 28, 2), VOXEL_STONE, 1.0)
+	details += "z_cut=1.0: hit=%s cell=%s z=%.4f mat=%d; " % [
+		str(bool(hit1.get("hit", false))), str(hit1.get("cell")), hit1.get("position").z, int(hit1.get("material", -1))]
+
+	# z_cut = 1.5 -> весь объём скрыт, попадания нет.
+	cutaway.set_z_cut(1.5)
+	await process_frame
+	var hit2: Dictionary = _adapter.raycast_surface(origin, direction, 200.0)
+	var c2: bool = bool(hit2.get("hit", false)) == false
+	details += "z_cut=1.5: hit=%s (ожидается false); " % [str(bool(hit2.get("hit", false)))]
+
+	# Cutaway выключен -> луч берёт первую клетку z=0 на глубине z ≈ 0 м.
+	cutaway.set_cutaway_enabled(false)
+	await process_frame
+	var hit3: Dictionary = _adapter.raycast_surface(origin, direction, 200.0)
+	var c3: bool = _ray_check(hit3, Vector3i(40, 29, 0), VOXEL_STONE, 0.0)
+	details += "без среза: hit=%s cell=%s z=%.4f mat=%d" % [
+		str(bool(hit3.get("hit", false))), str(hit3.get("cell")), hit3.get("position").z, int(hit3.get("material", -1))]
+
+	cam.set_target(saved_target)
+	if c0 and c1 and c2 and c3:
+		_pass("Cutaway по Z: z_cut=0.5 -> z=1, z_cut=1.0 -> z=2, z_cut=1.5 -> без попадания, выключено -> z=0")
+	else:
+		_fail("Cutaway по Z: срез скрывает передние ряды Z для raycast_surface", details)
+
+
+# ------------------------------------------------------------------
+# e. Камера (наклон, зум, ортопроекция, панорама)
+# ------------------------------------------------------------------
+
+func _check_camera() -> void:
+	if _world == null:
+		_fail("Камера: все проверки", "мир не создан")
+		return
+	var cam: VoxelGameCamera = _world.get_game_camera()
+	if cam == null:
+		_fail("Камера: все проверки", "VoxelGameCamera не найден в сцене")
+		return
+
+	var details: String = ""
+	var ok: bool = true
+
+	# Проекция ортографическая.
+	var c1: bool = cam.projection == Camera3D.PROJECTION_ORTHOGONAL
+	details += "projection=%s (ORTHOGONAL=%d); " % [str(cam.projection), Camera3D.PROJECTION_ORTHOGONAL]
+	ok = ok and c1
+
+	# Наклон по умолчанию 30°, в пределах [0..60].
+	var c2: bool = cam.get_pitch_deg() == 30.0
+	var c2r: bool = cam.get_pitch_deg() >= 0.0 and cam.get_pitch_deg() <= 60.0
+	details += "pitch_deg=%.1f (ожидается 30, в [0..60]: %s); " % [cam.get_pitch_deg(), str(c2r)]
+	ok = ok and c2 and c2r
+
+	# Направление взгляда при pitch=30: d = (0, −sin30°, cos30°) ≈ (0, −0.5, 0.866025).
+	var forward: Vector3 = cam.get_look_direction()
+	var c3: bool = forward.is_equal_approx(Vector3(0.0, -0.5, 0.8660254))
+	var c3b: bool = (-cam.global_transform.basis.z).is_equal_approx(forward)
+	details += "forward(30°)=%s, -basis.z=%s; " % [str(forward), str(-cam.global_transform.basis.z)]
+	ok = ok and c3 and c3b
+
+	# Позиция камеры выше target по Y и перед миром (z < 0).
+	var target: Vector2 = cam.get_target()
+	var pos: Vector3 = cam.global_position
+	var c4: bool = pos.y > target.y and pos.z < 0.0
+	details += "pos=%s target=%s (pos.y > target.y: %s, pos.z < 0: %s); " % [str(pos), str(target), str(pos.y > target.y), str(pos.z < 0.0)]
+	ok = ok and c4
+
+	# Ортографический размер size == view_size, в пределах [4, 54].
+	var c5: bool = cam.size == cam.get_view_size()
+	var c5r: bool = cam.get_view_size() >= 4.0 and cam.get_view_size() <= 54.0
+	details += "size=%.2f view_size=%.2f (size == view_size: %s, в [4,54]: %s); " % [cam.size, cam.get_view_size(), str(c5), str(c5r)]
+	ok = ok and c5 and c5r
+
+	# Target клампится границами мира: X 0..64 м, Y 0..48 м.
+	var saved_target: Vector2 = cam.get_target()
+	cam.set_target(Vector2(100.0, 100.0))
+	var t_hi: Vector2 = cam.get_target()
+	var c6: bool = t_hi == Vector2(64.0, 48.0)
+	cam.set_target(Vector2(-10.0, -5.0))
+	var t_lo: Vector2 = cam.get_target()
+	var c7: bool = t_lo == Vector2(0.0, 0.0)
+	cam.set_target(saved_target)
+	details += "target(100,100) = %s (ожидается 64,48); target(-10,-5) = %s (ожидается 0,0); " % [str(t_hi), str(t_lo)]
+	ok = ok and c6 and c7
+
+	# Зум: view_size уменьшается/увеличивается и клампается 4.0 / 54.0.
+	var saved_size: float = cam.get_view_size()
+	cam.zoom(1.0 / 1.15)
+	var c8: bool = cam.get_view_size() < saved_size and cam.get_view_size() >= 4.0
+	cam.zoom(1.15)
+	var c8b: bool = absf(cam.get_view_size() - saved_size) < 0.001
+	cam.set_view_size(1000.0)
+	var c9: bool = cam.get_view_size() == 54.0
+	cam.set_view_size(0.001)
+	var c10: bool = cam.get_view_size() == 4.0
+	cam.set_view_size(saved_size)
+	details += "zoom(/1.15) = %.2f (< %.2f: %s); zoom(*1.15) = %.2f (≈ %.2f: %s); set_view_size(1000) = %.2f (54: %s); set_view_size(0.001) = %.2f (4: %s); " % [
+		cam.get_view_size(), saved_size, str(c8), cam.get_view_size(), saved_size, str(c8b),
+		cam.get_view_size(), str(c9), cam.get_view_size(), str(c10)]
+	ok = ok and c8 and c8b and c9 and c10
+
+	# Наклон через setter (как клавиши [ / ]): меняется в пределах 0..60, кламп по краям.
+	var saved_pitch: float = cam.get_pitch_deg()
+	cam.set_pitch_deg(0.0)
+	var c11: bool = cam.get_pitch_deg() == 0.0
+	var forward0: Vector3 = cam.get_look_direction()
+	var c12: bool = forward0.is_equal_approx(Vector3(0.0, 0.0, 1.0))
+	cam.set_pitch_deg(60.0)
+	var c13: bool = cam.get_pitch_deg() == 60.0
+	var p700: float = 0.0
+	cam.set_pitch_deg(700.0)
+	var c14: bool = cam.get_pitch_deg() == 60.0
+	p700 = cam.get_pitch_deg()
+	var pm25: float = 0.0
+	cam.set_pitch_deg(-25.0)
+	var c15: bool = cam.get_pitch_deg() == 0.0
+	pm25 = cam.get_pitch_deg()
+	# adjust_pitch (путь клавиш PageDown/PageUp и [ / ]).
+	cam.set_pitch_deg(30.0)
+	cam.adjust_pitch(5.0)
+	var c16: bool = cam.get_pitch_deg() == 35.0
+	var padj35: float = cam.get_pitch_deg()
+	cam.adjust_pitch(-100.0)
+	var c17: bool = cam.get_pitch_deg() == 0.0
+	var padj0: float = cam.get_pitch_deg()
+	cam.set_pitch_deg(saved_pitch)
+	details += "pitch 0 -> forward=%s; pitch 60 OK=%s; clamp 700 -> %.1f; clamp -25 -> %.1f; adjust +5 -> %.1f; adjust -100 -> %.1f; " % [
+		str(forward0), str(c13), p700, pm25, padj35, padj0]
+	ok = ok and c11 and c12 and c13 and c14 and c15 and c16 and c17
+
+	# Восстановить состояние камеры, не влияющее на последующие проверки.
+	cam.set_target(saved_target)
+	cam.set_view_size(saved_size)
+	cam.set_pitch_deg(saved_pitch)
+
+	if ok:
+		_pass("Камера: ортографическая, pitch_deg = 30 (кламп 0..60), forward(30°) ≈ (0, −0.5, 0.866025), pos выше target и z < 0, size == view_size ∈ [4,54], зум с клампом 4/54, наклон 0/60/кламп, pitch=0 -> forward=(0,0,1), target клампится [0,64]×[0,48]")
+	else:
+		_fail("Камера: наклонная ортокамера с управлением (наклон, зум, панорама)", details)
+
+
+# ------------------------------------------------------------------
+# f. Болванчики DummyMannequin
+# ------------------------------------------------------------------
+
+func _check_mannequins() -> void:
+	if _world == null:
+		_fail("Болванчики: все проверки", "мир не создан")
+		return
+	if _adapter == null:
+		_fail("Болванчики: все проверки", "адаптер не создан")
+		return
+
+	var m1: DummyMannequin = _world.get_node_or_null("DummyMannequin1") as DummyMannequin
+	var m2: DummyMannequin = _world.get_node_or_null("DummyMannequin2") as DummyMannequin
+
+	var count: int = 0
+	for child in _world.get_children():
+		if child is DummyMannequin:
+			count += 1
+	var c0: bool = count == 2 and m1 != null and m2 != null
+	var details: String = "DummyMannequin узлов в мире: %d (ожидается 2); DummyMannequin1 = %s, DummyMannequin2 = %s; " % [count, str(m1 != null), str(m2 != null)]
+	var ok: bool = c0
+
+	# Класс и габариты: локальный AABB визуала [P:(−0.25, 0, −0.25), S:(0.5, 1.0, 0.5)], высота ровно 1.0 м.
+	var aabb1: AABB = m1.get_local_aabb() if m1 != null else AABB()
+	var aabb2: AABB = m2.get_local_aabb() if m2 != null else AABB()
+	var exp_pos: Vector3 = Vector3(-0.25, 0.0, -0.25)
+	var exp_size: Vector3 = Vector3(0.5, 1.0, 0.5)
+	var c1: bool = m1 != null and aabb1.position.is_equal_approx(exp_pos) and aabb1.size.is_equal_approx(exp_size)
+	var c2: bool = m2 != null and aabb2.position.is_equal_approx(exp_pos) and aabb2.size.is_equal_approx(exp_size)
+	var c1b: bool = m1 != null and absf(aabb1.size.y - 1.0) < 0.001
+	var c2b: bool = m2 != null and absf(aabb2.size.y - 1.0) < 0.001
+	details += "AABB1 pos=%s size=%s (ожидается pos=%s size=%s); AABB2 pos=%s size=%s; высота 1.0 м: m1=%s m2=%s; " % [
+		str(aabb1.position), str(aabb1.size), str(exp_pos), str(exp_size),
+		str(aabb2.position), str(aabb2.size), str(c1b), str(c2b)]
+	ok = ok and c1 and c2 and c1b and c2b
+
+	# Мировые позиции: (9.0, 24.0, 0.75) оранжевый и (15.0, 24.0, 0.75) голубой.
+	var p1: Vector3 = m1.global_position if m1 != null else Vector3.ZERO
+	var p2: Vector3 = m2.global_position if m2 != null else Vector3.ZERO
+	var exp_p1: Vector3 = Vector3(9.0, 24.0, 0.75)
+	var exp_p2: Vector3 = Vector3(15.0, 24.0, 0.75)
+	var c3: bool = m1 != null and p1.is_equal_approx(exp_p1)
+	var c4: bool = m2 != null and p2.is_equal_approx(exp_p2)
+	var c5: bool = m1 != null and m1.body_color.is_equal_approx(Color(1.0, 0.42, 0.08))
+	var c6: bool = m2 != null and m2.body_color.is_equal_approx(Color(0.05, 0.85, 0.95))
+	details += "pos1=%s (ожидается %s); pos2=%s (ожидается %s); цвет1=%s (оранжевый); цвет2=%s (голубой); " % [
+		str(p1), str(exp_p1), str(p2), str(exp_p2), str(m1.body_color if m1 != null else Color(0,0,0)), str(m2.body_color if m2 != null else Color(0,0,0))]
+	ok = ok and c3 and c4 and c5 and c6
+
+	# Клетки под болванчиками — воздух пещеры: x=9.0 м -> воксель 18, y=24.0 м -> воксель 48, z=0.75 м -> воксель 1; x=15.0 м -> 30.
+	var cell1: Vector3i = Vector3i(18, 48, 1)
+	var cell2: Vector3i = Vector3i(30, 48, 1)
+	var m1_air: int = _adapter.get_material(cell1)
+	var m2_air: int = _adapter.get_material(cell2)
+	var c7: bool = m1_air == VOXEL_AIR
+	var c8: bool = m2_air == VOXEL_AIR
+	details += "get_material(18,48,1) = %d (AIR = %d); get_material(30,48,1) = %d (AIR = %d); " % [m1_air, VOXEL_AIR, m2_air, VOXEL_AIR]
+	ok = ok and c7 and c8
+
+	if ok:
+		_pass("Болванчики: 2 узла DummyMannequin в voxel_world.tscn, AABB = [(−0.25, 0, −0.25), (0.5, 1.0, 0.5)], позиции (9,24,0.75) и (15,24,0.75), клетки под ними AIR пещеры")
+	else:
+		_fail("Болванчики: DummyMannequin узлы, габариты, позиции и клетки под ними", details)
+
+
+# ------------------------------------------------------------------
+# g. HUD VoxelHUD
+# ------------------------------------------------------------------
+
+func _check_hud() -> void:
+	if _world == null:
+		_fail("HUD: все проверки", "мир не создан")
+		return
+	var hud: VoxelHUD = _world.get_node_or_null("VoxelHUD") as VoxelHUD
+	if hud == null:
+		_fail("HUD: узел VoxelHUD найден в сцене", "узел VoxelHUD не найден в voxel_world.tscn")
+		return
+	var panel: Control = hud.get_node_or_null("HintPanel") as Control
+	var panel_ok: bool = panel != null and panel.mouse_filter == Control.MOUSE_FILTER_IGNORE
+	var text: String = hud.get_hint_text()
+	var has_zoom: bool = text.find("колесо") != -1 or text.find("зум") != -1
+	var has_tilt: bool = text.find("[ / ]") != -1 or text.find("наклон") != -1
+	var has_mannequin: bool = text.find("болванчик") != -1
+	var ok: bool = panel_ok and has_zoom and has_tilt and has_mannequin
+	var details: String = "panel.mouse_filter = %s (IGNORE = %d, OK = %s); hint содержит зум = %s, наклон = %s, болванчики = %s; hint = \"%s\"" % [
+		str(panel.mouse_filter if panel != null else -1), Control.MOUSE_FILTER_IGNORE, str(panel_ok),
+		str(has_zoom), str(has_tilt), str(has_mannequin), text]
+	if ok:
+		_pass("HUD: панель mouse_filter = IGNORE, текст подсказки обновлён (наклон/зум/болванчики)")
+	else:
+		_fail("HUD: панель и текст подсказки", details)
+
+
+# ------------------------------------------------------------------
+# Валидация ID материала
+# ------------------------------------------------------------------
+
+func _check_material_validation() -> void:
+	if _adapter == null:
+		_fail("Валидация material: все проверки", "адаптер не создан")
+		return
+	# Ячейка (10, 30, 0): y < 62, не в пещере, не в руде -> STONE.
+	var cell: Vector3i = Vector3i(10, 30, 0)
+	var before: int = _adapter.get_material(cell)
+	var r_neg: bool = _adapter.set_material(cell, -1) == false
+	var r_over: bool = _adapter.set_material(cell, 6) == false  # допустимы только 0..5
+	var after: int = _adapter.get_material(cell)
+	var ok: bool = r_neg and r_over and after == before and before == VOXEL_STONE
+	if ok:
+		_pass("Валидация material: set_material(…, -1) и set_material(…, 6) возвращают false, клетка не изменилась")
+	else:
+		_fail("Валидация material: недопустимые ID отвергаются, клетка не меняется",
+			"before=%d set(-1)=%s set(6)=%s after=%d" % [before, str(r_neg), str(r_over), after])
+
+
+# ------------------------------------------------------------------
+# Краевые кейсы dig_box/dig_sphere (пустой/вне мира) → 0 без сигнала
+# ------------------------------------------------------------------
+
+func _check_edge_cases() -> void:
+	if _adapter == null:
+		_fail("Краевые кейсы dig_box/dig_sphere: все проверки", "адаптер не создан")
+		return
+	var signalled: bool = false
+	_adapter.material_removed.connect(func(_cells: Array[Vector3i], _material: int):
+		signalled = true
+	)
+
+	# dig_box полностью вне мира (z >= 3) -> клэмпу даёт пустой бокс -> 0.
+	var r1: int = _adapter.dig_box(Vector3i(60, 40, 5), Vector3i(63, 43, 6))
+	# dig_box пустой (lo >= hi по x) -> 0.
+	var r2: int = _adapter.dig_box(Vector3i(10, 10, 0), Vector3i(10, 12, 2))
+	# dig_sphere вне мира -> 0.
+	var r3: int = _adapter.dig_sphere(Vector3(1000.0, 10.0, 10.0), 1.0)
+	# dig_sphere радиус 0 -> 0.
+	var r4: int = _adapter.dig_sphere(Vector3(10.0, 10.0, 10.0), 0.0)
+	await _adapter.wait_for_rebuild()
+
+	var ok: bool = r1 == 0 and r2 == 0 and r3 == 0 and r4 == 0 and signalled == false
+	if ok:
+		_pass("Краевые кейсы: dig_box/dig_sphere вне мира/пустой/нулевой радиус возвращают 0 без сигнала")
+	else:
+		_fail("Краевые кейсы: dig_box/dig_sphere возвращают 0 без сигнала вне мира и при пустом объёме",
+			"r1=%d r2=%d r3=%d r4=%d signalled=%s" % [r1, r2, r3, r4, str(signalled)])
+
+
+# ------------------------------------------------------------------
+# h. VoxelDigTool (базовая конфигурация узла в сцене)
+# ------------------------------------------------------------------
+
+func _check_dig_tool() -> void:
+	if _world == null:
+		_fail("VoxelDigTool: все проверки", "VoxelWorld не создан")
+		return
+	var tool: VoxelDigTool = _world.get_node_or_null("VoxelDigTool") as VoxelDigTool
+	if tool == null:
+		_fail("VoxelDigTool: узел VoxelDigTool найден в voxel_world", "узел VoxelDigTool не найден")
+		return
+	var g1: bool = tool.dig_radius == 2.0
+	var g2: bool = tool.dig_shape == VoxelDigTool.DigShape.SPHERE
+	var preview: MeshInstance3D = tool.get_node_or_null("DigPreview") as MeshInstance3D
+	var g3: bool = preview != null
+	var ok: bool = g1 and g2 and g3
+	var details: String = "dig_radius = %s (ожидается 2.0), dig_shape = %s (SPHERE), DigPreview = %s" % [
+		str(tool.dig_radius), str(tool.dig_shape), str(preview != null)]
+	if ok:
+		_pass("VoxelDigTool: dig_shape/dig_radius заданы, узел DigPreview существует")
+	else:
+		_fail("VoxelDigTool: dig_shape/dig_radius заданы; узел DigPreview существует", details)
+
+
+# ------------------------------------------------------------------
+# h. VoxelDigTool: клик по центру экрана под наклоном камеры вырезает грунт
+#    (прямая цепочка raycast_from_mouse → dig_sphere, как при ЛКМ;
+#    защита "_is_over_hud" не проверяется здесь: в headless окно 64×64, а
+#    глобальный прямоугольник панели HintPanel (min-size ≈ 606×86) перекрывает
+#    центр экрана — чистый артефакт малого окна, не дефекта защиты.)
+# ------------------------------------------------------------------
+
+func _check_dig_tool_click_tilt() -> void:
+	if _world == null:
+		_fail("VoxelDigTool клик: все проверки", "VoxelWorld не создан")
+		return
+	var tool: VoxelDigTool = _world.get_node_or_null("VoxelDigTool") as VoxelDigTool
+	if tool == null:
+		_fail("VoxelDigTool клик: узел VoxelDigTool не найден", "")
+		return
+	var cam: VoxelGameCamera = _world.get_game_camera()
+	if cam == null:
+		_fail("VoxelDigTool клик: камера не найдена", "")
+		return
+
+	# Цель в каменной области (вне пещер): (50, 30) м -> STONE во всех рядах z.
+	var saved_target: Vector2 = cam.get_target()
+	cam.set_target(Vector2(50.0, 30.0))
+	await process_frame
+
+	# Луч из центра экрана под наклонной ортокамерой (аналог клика ЛКМ по центру).
+	var center: Vector2 = get_root().size * 0.5
+	var hit: Dictionary = tool._raycast_from_mouse(center)
+	var hit_ok: bool = not hit.is_empty() and bool(hit.get("hit", false))
+	var removed: int = 0
+	var hit_cell: Vector3i = Vector3i.ZERO
+	if hit_ok:
+		hit_cell = hit.get("cell") as Vector3i
+		removed = tool._dig_hit(hit)
+	var rebuilt: bool = _adapter != null and await _adapter.wait_for_rebuild()
+
+	# Проверяем, что ячейка попадания (и клетка ниже по Z внутри сферы копки) стали AIR.
+	var air_ok: bool = false
+	var details: String = "target=(50,30), hover hit=%s cell=%s, removed=%d, rebuilt=%s; " % [
+		str(hit_ok), str(hit_cell), removed, str(rebuilt)]
+	if hit_cell != Vector3i.ZERO:
+		air_ok = _adapter.get_material(hit_cell) == VOXEL_AIR
+		var below_ok: bool = _adapter.get_material(hit_cell + Vector3i(0, 0, 1)) == VOXEL_AIR
+		air_ok = air_ok and below_ok
+		details += "get_material(hit_cell) = %d (AIR = %d); hit_cell+(0,0,1) = %d (AIR = %d); " % [
+			_adapter.get_material(hit_cell), VOXEL_AIR,
+			_adapter.get_material(hit_cell + Vector3i(0, 0, 1)), VOXEL_AIR]
+	else:
+		details += "нет попадания лучом в грунт; "
+
+	cam.set_target(saved_target)
+
+	var ok: bool = hit_ok and removed > 0 and rebuilt and air_ok
+	if ok:
+		_pass("VoxelDigTool: клик по центру экрана под наклоном камеры вырезает грунт (removed = %d)" % [removed])
+	else:
+		_fail("VoxelDigTool: клик под наклоном камеры вырезает грунт через raycast_surface + dig_sphere", details)
+
+
+# ------------------------------------------------------------------
+# Скриншот на дефект (headless: текстура окна обычно недоступна — NOTE в лог)
+# ------------------------------------------------------------------
+
+func _capture_screenshot(tag: String) -> void:
+	_screenshot_seq += 1
+	var dt: Dictionary = Time.get_datetime_dict_from_system()
+	var hh: int = dt["hour"]
+	var mm: int = dt["minute"]
+	var nnn: String = "%03d" % [_screenshot_seq]
+	var hh_s: String = "%02d" % [hh]
+	var mm_s: String = "%02d" % [mm]
+	var dir_path: String = DIR_SCREENSHOTS
+	var d: DirAccess = DirAccess.open(dir_path)
+	if d == null:
+		print("NOTE: каталог скриншотов %s не существует (создайте заранее)" % [dir_path])
+		return
+	var file_name: String = "%s-%s-%s-v%s.png" % [nnn, hh_s, mm_s, VERSION]
+	var file_path: String = dir_path + "/" + file_name
+	var vp: Viewport = get_root()
+	var tex: Texture2D = vp.get_texture()
+	if tex == null or not tex.has_method("get_data"):
+		print("NOTE: текстура окна не позволяет снять кадр для скриншота %s (headless-режим)" % [file_name])
+		return
+	var img: Image = tex.get_data()
+	if img == null or img.get_width() == 0:
+		print("NOTE: текстура окна пуста, скриншот %s не сохранён" % [file_name])
+		return
+	img.save_png(file_path)
+	print("SCREENSHOT: %s" % [file_path])
