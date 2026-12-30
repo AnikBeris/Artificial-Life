@@ -187,6 +187,34 @@ func find_path(from: Vector3i, to: Vector3i) -> Array[Vector3i]:
 	return empty
 
 
+## Кандидаты рабочей позиции для копания клетки cell (v0.10.0 — публичный API
+## для классификации превью и проверок доступности): стоячие узлы — соседи cell
+## по X/Y (dx, dy ∈ {-1,0,1}, dz = 0, исключая саму cell). Пустой массив, если
+## стоячих кандидатов нет.
+func get_work_positions(cell: Vector3i) -> Array[Vector3i]:
+	return _work_candidates(cell)
+
+
+## Множество узлов графа, достижимых из from (BFS по рёбрам единичного веса):
+## Dictionary Vector3i → int (кратчайшее расстояние в рёбрах). Пустой словарь,
+## если from не в графе. Используется DigZoneTool (цвета превью) и
+## DigJobSystem (SUSPENDED/PENDING при изменении графа).
+func get_reachable_nodes(from: Vector3i) -> Dictionary:
+	return _distances_from(from)
+
+
+## Есть ли у клетки cell достижимая из from рабочая позиция (сосед-стоячая
+## позиция по X/Y в том же z-ряду). false — from не в графе или подхода нет.
+func is_cell_accessible(from: Vector3i, cell: Vector3i) -> bool:
+	if not _nodes.has(from):
+		return false
+	var distances: Dictionary = _distances_from(from)
+	for pos: Vector3i in _work_candidates(cell):
+		if distances.has(pos):
+			return true
+	return false
+
+
 ## Ближайшая достижимая рабочая позиция для копания клетки cell из from:
 ## стоячие позиции — соседи cell по X/Y (dx, dy ∈ {-1,0,1}, dz = 0, исключая
 ## саму cell), достижимые из from; выбирается с минимальным путём. INVALID_CELL

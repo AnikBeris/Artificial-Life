@@ -14,7 +14,7 @@ extends SceneTree
 ## Запуск:
 ##   "D:/__Godot_v4.8-stable_win64.exe/Godot_v4.8-stable_win64.exe" --headless --path <Project> --script res://test_scripts/test_v090_walkability.gd
 
-const VERSION: String = "0.9.0"
+const VERSION: String = "0.10.0"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
 
 const WORLD_SIZE: Vector3i = Vector3i(128, 96, 3)

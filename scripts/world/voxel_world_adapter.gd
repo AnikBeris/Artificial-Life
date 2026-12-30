@@ -91,8 +91,8 @@ extends RefCounted
 ##         _raycast_surface_cutaway);
 ##       * состояние cutaway толкает CutawayController через set_cutaway_state()
 ##         после каждого изменения среза (в т.ч. отложенный _apply из _ready);
-##   - set_material валидирует material: допустимы только 0..5
-##     (MaterialDefs.AIR..MaterialDefs.ORE), иначе false (без записи в TYPE/SDF);
+##   - set_material валидирует material: допустимы только ID по MaterialDefs.is_valid
+##     (0..6: AIR..NORMAL, v0.10.0), иначе false (без записи в TYPE/SDF);
 ##   - ссылки _world/_terrain/_tool проверяются is_instance_valid (сброс при
 ##     освобождённых узлах/объектах — см. _get_terrain/_get_tool);
 ##   - перестройка меша/коллизий после правки асинхронная (задачи мешера в пуле
@@ -115,8 +115,10 @@ const INVALID_CELL := Vector3i(-1, -1, -1)
 
 ## ID материалов — единый источник правды в MaterialDefs.
 const VOXEL_AIR: int = MaterialDefs.AIR
-## Старший допустимый ID материала (материалы 0..5: AIR..ORE).
+## ID руды (историческое имя; допустимы все ID 0..COUNT-1 по MaterialDefs.is_valid).
 const VOXEL_ORE: int = MaterialDefs.ORE
+## ID обычной земли (v0.10.0, ID 6).
+const VOXEL_NORMAL: int = MaterialDefs.NORMAL
 
 ## Маска луча по грунту: только выделенный слой terrain (слой 2, бит 1 → значение 2),
 ## чтобы чужие тела на слое 1 не перехватывали луч (terrain.collision_layer = 3:
@@ -177,7 +179,7 @@ func get_material(cell: Vector3i) -> int:
 
 
 ## Установить материал клетки (канал TYPE + пересчёт SDF по единой схеме от TYPE).
-## Допустимы только ID материалов 0..5 (MaterialDefs.AIR..MaterialDefs.ORE).
+## Допустимы только ID материалов 0..6 (MaterialDefs.is_valid: AIR..NORMAL).
 ## false — недопустимый материал, клетка вне мира, блок не загружен/не редактируется
 ## или backend не готов.
 func set_material(cell: Vector3i, material: int) -> bool:

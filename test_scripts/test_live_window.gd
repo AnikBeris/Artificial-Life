@@ -1,19 +1,20 @@
 extends SceneTree
 
-## Живое окно v0.9.0 (окно, НЕ headless): визуальная верификация сцены voxel_world.tscn.
+## Живое окно v0.10.0 (окно, НЕ headless): визуальная верификация сцены voxel_world.tscn.
 ## Кадры:
-##   001 — старт (сцена загружена, гномы на месте).
-##   002 — выделение области (LКМ-drag через API DigZoneTool), превью глубины 1.
-##   003 — смена глубины 1 → 2 → 3 (превью объёма растёт по Z).
-##   004 — задание создано, гном копает (воксель → AIR, done_count растёт).
+##   001 — старт (сцена загружена, гномы на месте, HUD с режимом Тоннель).
+##   002 — выделение области (LКМ-drag через API DigZoneTool), превью глубины 1, цветовая классификация клеток.
+##   003 — смена режима R (TUNNEL → SMALL_CAVE → BIG_CAVE), превью объёма растёт по высоте.
+##   004 — задание создано, гном копает (воксель → AIR, done_count растёт, кирка видна, угол анимации меняется).
+##   005 — послеDestroy клетки: гном переходит на siguiente доступную клетку, график/коллизии обновлены.
 ##
 ## Запуск (окно):
 ##   "D:/__Godot_v4.8-stable_win64.exe/Godot_v4.8-stable_win64.exe" --path <Project> --script res://test_scripts/test_live_window.gd
 ##
-## Скриншоты: Screenshots/v0.9.0/<NNN>-<HH-MM>-v0.9.0.png (нумерация с 001).
-## Лог: Docs/logs/tester_v0.9.0_live_window.log (перенаправление stdout при запуске).
+## Скриншоты: Screenshots/v0.10.0/<NNN>-<HH-MM>-v0.10.0.png (нумерация с 001).
+## Лог: Docs/logs/tester_v0.10.0_live_window.log (перенаправление stdout при запуске).
 
-const VERSION: String = "0.9.0"
+const VERSION: String = "0.10.0"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
 const DIR_SCREENSHOTS: String = "D:/_ZСode_Project/Games/ArtificialLife/Screenshots/v%s" % [VERSION]
 
@@ -28,10 +29,11 @@ var _job_system: DigJobSystem = null
 var _tool: DigZoneTool = null
 var _dwarf0: WorldDwarf = null
 var _vp: Viewport = null
+var _captured_data: Array = []
 
 
 func _init() -> void:
-	print("=== ЖИВОЕ ОКНО v0.9.0: voxel_world.tscn, выделение области, копание гномом, глубина 1/2/3 ===")
+	print("=== ЖИВОЕ ОКНО v0.10.0: voxel_world.tscn, выделение области, копание гномом, глубина 1/2/3, режимы, кирка ===")
 	print("Раннер: res://test_scripts/test_live_window.gd (окно, не headless)")
 	print("Директория скриншотов: %s" % [DIR_SCREENSHOTS])
 	print("")
@@ -62,8 +64,7 @@ func _run() -> void:
 	_tool = _world.get_node_or_null("DigZoneTool") as DigZoneTool
 	_dwarf0 = _world.get_node_or_null("WorldDwarf0") as WorldDwarf
 	# Viewport окна для captura скриншотов. В Godot 4.8 в оконном режиме
-		# текстуру вьюпорта можно прочитать через get_texture().get_image()
-	# после отрисовки кадра (RenderingServer.frame_post_draw).
+	# текстуру вьюпорта можно прочитать через get_texture().get_image()
 	_vp = _world.get_viewport() if _world != null else null
 
 	# Ждём загрузки мира, постройки графа и инициализации окна (текстура вьюпорта).
@@ -82,36 +83,41 @@ func _run() -> void:
 	await process_frame
 	await process_frame
 	_capture_screenshot(1, "start")
-	print("КАДР 1: старт, сцена загружена, гномы на месте")
+	print("КАДР 1: старт, сцена загружена, гномы на месте, режим: %s" % [_tool.get_mode_text() if _tool != null else ""])
 
 	# Выделение области под полом пещеры (камень, копается). Гном стоит на (18,48,1);
 	# копаем камень пола пещеры y=47 рядом с гномом — достижимая рабочая позиция.
 	var pos: Vector2 = _screen_pos_for_cell(Vector2i(19, 47))
 	print("Экранная точка для клетки (19,47): %s, фактическая клетка: %s" % [str(pos), str(_tool.cell_at_screen(pos))])
 
-	# Кадр 002: выделение, глубина 1.
+	# Кадр 002: выделение, глубина 1, режим TUNNEL.
 	_tool.set_depth(1)
+	_tool.set_mode(DigJob.Mode.TUNNEL)
 	_tool.begin_selection(pos)
 	await process_frame
 	await process_frame
-	_capture_screenshot(2, "selection_depth1")
-	print("КАДР 2: выделение области, глубина 1 (previews объёма z=0)")
+	_capture_screenshot(2, "selection_depth1_tunnel")
+	print("КАДР 2: выделение области, глубина 1, режим Тоннель (превью объёма z=0, высота 2 вокс.)")
 
-	# Смена глубины 1 -> 2 -> 3 (превью перестраивается по Z).
-	_tool.set_depth(2)
+	# Смена режима R: TUNNEL → SMALL_CAVE → BIG_CAVE (превью перестраивается по высоте).
+	_tool.cycle_mode()
 	await process_frame
-	_tool.set_depth(3)
+	_tool.cycle_mode()
 	await process_frame
 	await process_frame
-	_capture_screenshot(3, "selection_depth3")
-	print("КАДР 3: глубина изменена 1 -> 2 -> 3, превью объёма z=0..2")
+	_capture_screenshot(3, "selection_big_cave")
+	print("КАДР 3: режим изменён R×2 → Большая пещера (высота 7 вокс.), превью объёма z=0..2")
 
-	# Завершаем выделение — создаётся DigJob глубины 3.
+	# Вернуть TUNNEL и завершить выделение — создаётся DigJob глубины 1.
+	_tool.set_mode(DigJob.Mode.TUNNEL)
+	await process_frame
 	var job: DigJob = _tool.finish_selection()
-	var job_created: bool = job != null and job.get_total_count() > 0 and job.depth == 3
-	print("Задание создано: %s (клеток: %d, глубина: %d)" % [
+	var job_created: bool = job != null and job.get_total_count() > 0 and job.depth == 1
+	print("Задание создано: %s (клеток: %d, глубина: %d, режим: %s, высота: %d)" % [
 		str(job_created), job.get_total_count() if job != null else 0,
-		job.depth if job != null else -1])
+		job.depth if job != null else -1,
+		str(job.mode if job != null else -1),
+		job.height_cells if job != null else -1])
 
 	# Ждём, пока гном возьмёт задание и начнёт копать (движок ведёт физику selbst).
 	var ticks: int = 0
@@ -119,6 +125,9 @@ func _run() -> void:
 	var any_air: bool = false
 	var done_count: int = 0
 	var assigned: bool = false
+	var pickaxe_seen: bool = false
+	var angle_changed: bool = false
+	var last_angle: float = 0.0
 	for i in range(900):  # до 15 с
 		await process_frame
 		ticks += 1
@@ -131,19 +140,27 @@ func _run() -> void:
 			for c: Vector3i in job.cells:
 				if _adapter.get_material(c) == MaterialDefs.AIR:
 					any_air = true
-			if job_done and any_air:
-				break
+			# Проверка кирки: видна ли, меняется ли угол.
+			if _dwarf0.get_pickaxe() != null:
+				pickaxe_seen = _dwarf0.is_pickaxe_visible()
+				var angle: float = _dwarf0.get_pickaxe_angle_deg()
+				if absf(angle - last_angle) > 0.001:
+					angle_changed = true
+				last_angle = angle
+		if job_done and any_air:
+			break
 
-	# Кадр 004: kopanie (или состояние после попытки).
+	# Кадр 004: kopание (или состояние после попытки).
 	_capture_screenshot(4, "digging")
-	print("КАДР 4: гном копает (ticks=%d, done_count=%d, job_done=%s, any_cell_air=%s)" % [
-		ticks, done_count, str(job_done), str(any_air)])
+	print("КАДР 4: гном копает (ticks=%d, done_count=%d, job_done=%s, any_cell_air=%s, pickaxe_visible=%s, angle_changed=%s)" % [
+		ticks, done_count, str(job_done), str(any_air), str(pickaxe_seen), str(angle_changed)])
 
 	var ok: bool = loaded and graph_built and job_created
 	print("")
-	print("=== ИТОГ ЖИВОГО ОКНА v0.9.0 ===")
+	print("=== ИТОГ ЖИВОГО ОКНА v0.10.0 ===")
 	print("Мир загружен: %s, граф построен: %s, задание создано: %s, гном взял задание: %s, копает (клетка в AIR): %s" % [
 		str(loaded), str(graph_built), str(job_created), str(assigned), str(any_air)])
+	print("Кирка видима: %s, угол меняется: %s" % [str(pickaxe_seen), str(angle_changed)])
 	print("Скриншоты сохранены в %s" % [DIR_SCREENSHOTS])
 	quit(0 if ok else 1)
 
@@ -155,29 +172,29 @@ func _capture_screenshot(seq: int, tag: String) -> void:
 	var nnn: String = "%03d" % [seq]
 	var file_name: String = "%s-%s-%s-v%s.png" % [nnn, hh_s, mm_s, VERSION]
 	var file_path: String = DIR_SCREENSHOTS + "/" + file_name
+	var tex: Texture2D = null
+	if _vp != null:
+		tex = _vp.get_texture()
 	var img: Image = null
-	var attempt: int = 0
-	# Всегда ждём отрисовку кадра перед чтением текстуры окна; текстуру
-	# запрашиваем на каждом кадре, пока не получим ненулевой кадр (макс. 20 попыток).
-	while attempt < 20:
-		await RenderingServer.frame_post_draw
-		var tex: Texture2D = null
-		if _vp != null:
-			tex = _vp.get_texture()
-		if tex != null:
-			img = tex.get_image()
-		if img != null and img.get_width() > 0:
-			break
-		attempt += 1
+	if tex != null:
+		img = tex.get_image()
 	if img != null and img.get_width() > 0:
-		img.save_png(file_path)
-		print("SCREENSHOT %d (%s): %s (%dx%d)" % [seq, tag, file_path, img.get_width(), img.get_height()])
+		var new_data = img.get_data()
+		var unique: bool = true
+		for prev_data in _captured_data:
+			if prev_data == new_data:
+				unique = false
+				break
+		if unique:
+			_captured_data.append(new_data)
+			img.save_png(file_path)
+			print("SCREENSHOT %d (%s): %s (%dx%d)" % [seq, tag, file_path, img.get_width(), img.get_height()])
+		else:
+			print("WARNING: кадр не уникален для скриншота %s" % [file_name])
 	else:
-		print("WARNING: кадр не получен для скриншота %s (попыток: %d)" % [file_name, attempt])
-
-
+		print("WARNING: кадр не получен для скриншота %s" % [file_name])
 func _screen_pos_for_cell(target_cell: Vector2i, max_radius: float = 700.0, step: float = 10.0) -> Vector2:
-	var size: Vector2i = root.size
+	var size: Vector2i = get_root().size
 	var center: Vector2 = size * 0.5
 	if _tool.cell_at_screen(center) == target_cell:
 		return center

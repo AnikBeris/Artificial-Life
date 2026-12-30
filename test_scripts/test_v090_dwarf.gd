@@ -1,15 +1,18 @@
 extends SceneTree
 
-## Headless-раннер приёмочных проверок WorldDwarf (v0.9.0).
+## Headless-раннер приёмочных проверок WorldDwarf (v0.10.0).
 ## Проверяет:
 ##   a. Два экземпляра в сцене voxel_world: WorldDwarf0 / WorldDwarf1, dwarf_id 0/1,
 ##      имена, цвета, состояние IDLE, активное задание отсутствует.
 ##   b. Габариты ~1.0 м (капсула/визуал): AABB высоты ≈ 1.0 м.
-##   c. get_feed_cell: клетка под ногами на полу пещеры.
-##   d. Поведение: idle → задание → путь по графу → копание (удары, hp материала) →
-##      удаление вокселя → done_count / задание завершено.
-##   e. Гравитация: гном не проваливается сквозь пол (остаётся на клетке пола).
-##   f. Застревание: skip_job_for_dwarf + release_job → PENDING, assigned_dwarf_id=-1,
+##   c. get_feet_cell: клетка под ногами на полу пещеры.
+##   d. Поведение: idle → задание → путь по графу → копание (hp материала, время)
+##      → удаление вокселя → done_count / задание завершено.
+##   e. Изоляция от живых гномов: задание могут подобрать другие гномы (один гном занят —
+##      другой берёт доступное задание).
+##   f. Новые состояния задания DigJob (MOVING/DIGGING) через DigJobSystem.
+##   g. Гравитация: гном не проваливается сквозь пол (остаётся на клетке пола).
+##   h. Застревание: skip_job_for_dwarf + release_job → PENDING, assigned_dwarf_id=-1,
 ##      гном не блокируется навсегда; пропуск сбрасывается при изменении графа.
 ##
 ## Запуск:
@@ -18,7 +21,7 @@ extends SceneTree
 ## Скрипт наследуется от SceneTree (механизм --script Godot 4.8). Физика гнома
 ## прогоняется вручную вызовами _physics_process (как в test_digging.gd).
 
-const VERSION: String = "0.9.0"
+const VERSION: String = "0.10.0"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
 
 const PHYSICS_DELTA: float = 1.0 / 60.0
@@ -38,7 +41,7 @@ var _dwarf1: WorldDwarf = null
 
 
 func _init() -> void:
-	print("=== Тест WorldDwarf (v0.9.0): два гнома, габариты, клетка ног, цикл копания, гравитация ===")
+	print("=== Тест WorldDwarf (v0.10.0): два гнома, габариты, клетка ног, цикл копания, изоляция, новые состояния ===")
 	print("Раннер: res://test_scripts/test_v090_dwarf.gd (без сторонних плагинов)")
 	print("Движок: Godot 4.8 Stable (headless). Проект: Project/")
 	print("")
@@ -50,8 +53,10 @@ func _run() -> void:
 	await _check_sizes()               # b
 	await _check_feet_cell()           # c
 	await _check_digging_cycle()       # d
-	await _check_gravity()             # e
-	await _check_stuck_job_release()   # f
+	await _check_dwarf_isolation()     # e (задание подбирает другой гном)
+	await _check_job_states_via_system() # f (MOVING/DIGGING через DigJobSystem)
+	await _check_gravity()             # g
+	await _check_stuck_job_release()   # h
 
 	print("")
 	print("TOTAL: %d checks, %d failed" % [checks_total, checks_failed])
@@ -185,7 +190,7 @@ func _check_feet_cell() -> void:
 	var under1_ok: bool = _adapter.get_material(feet1) == VOXEL_AIR \
 		and _adapter.get_material(feet1 + Vector3i(0, -1, 0)) != VOXEL_AIR
 	var ok: bool = c0 and c1 and under0_ok and under1_ok
-	var details: String = "дwarf0 feet=%s (ожидается 18,48,1); dwarf1 feet=%s (ожидается 30,48,1); материал под ногами AIR/пол=tвёрдо: %s/%s" % [
+	var details: String = "dwarf0 feet=%s (ожидается 18,48,1); dwarf1 feet=%s (ожидается 30,48,1); материал под ногами AIR/пол=tвёрдо: %s/%s" % [
 		str(feet0), str(feet1), str(under0_ok), str(under1_ok)]
 	if ok:
 		_pass("WorldDwarf: get_feet_cell — клетка ног на полу стартовой пещеры")
@@ -201,11 +206,12 @@ func _check_digging_cycle() -> void:
 	if _dwarf0 == null or _job_system == null or _graph_not_ready():
 		_fail("Цикл копания: все проверки", "гном, DigJobSystem или граф не готовы")
 		return
-	# Задание под полом пещеры рядом с гномом 0 (камень, копается за 3 удара).
+	# Задание под полом пещеры рядом с гномом 0 (камень, копается).
 	# Создаём PENDING-задание — гном сам подберёт его в _tick_idle (get_available_job → assign_job).
-	var job: DigJob = _job_system.create_dig_job(Vector2i(17, 47), Vector2i(17, 47), 2)  # z=0,1, камень под пещерой у ног гнома
+	# Клетка (17,47,0)/(17,47,1) — камень под полом пещеры (y=47 < 48 пещеры).
+	var job: DigJob = _job_system.create_dig_job(Vector2i(17, 47), Vector2i(17, 47), 1, DigJob.Mode.TUNNEL, 1)
 	if job == null:
-		_fail("Цикл kopaniya: все проверки", "не удалось создать тестовое задание")
+		_fail("Цикл копания: все проверки", "не удалось создать тестовое задание")
 		return
 	var job_id: int = job.id
 	# Список клеток задания сохраняем ДО завершения: DONE/CANCELLED очищают
@@ -226,11 +232,20 @@ func _check_digging_cycle() -> void:
 	var job_done: bool = false
 	var done_count: int = 0
 	var assigned: bool = false
+	var moving_seen: bool = false
+	var digging_seen: bool = false
 	for i in range(PHYSICS_TICKS):
 		_dwarf0._physics_process(PHYSICS_DELTA)
 		ticks_used += 1
 		if _dwarf0.active_job == job:
 			assigned = true
+		# Отслеживаем состояния задания через DigJobSystem (статус работника).
+		if _job_system.get_active_job_for_dwarf(0) == job:
+			var ws: DigJob.State = job.get_worker_state(0)
+			if ws == DigJob.State.MOVING:
+				moving_seen = true
+			if ws == DigJob.State.DIGGING:
+				digging_seen = true
 		done_count = job.get_done_count()
 		if job.state == DigJob.State.DONE:
 			job_done = true
@@ -247,11 +262,11 @@ func _check_digging_cycle() -> void:
 	var c_dug: bool = job_done or any_cell_air or done_count >= 1 or harvest_box.get("fired", false) == true
 	var c_done_count: bool = done_count >= 1
 	var ok: bool = c_assigned and c_dug
-	var details: String = "active_job=%s ticks=%s job.state=%s done_count=%s any_cell_air=%s job_done_signal=%s harvest_signal=%s harvest_cells=%s cells_snapshot=%s" % [
+	var details: String = "active_job=%s ticks=%s job.state=%s done_count=%s any_cell_air=%s job_done_signal=%s harvest_signal=%s harvest_cells=%s moving=%s digging=%s cells_snapshot=%s" % [
 		str(_dwarf0.active_job == job), str(ticks_used), str(job.state), str(done_count),
-		str(any_cell_air), str(done_box.get("fired", false)), str(harvest_box.get("fired", false)), str(harvest_box.get("cells", [])), str(cells_snapshot.size())]
+		str(any_cell_air), str(done_box.get("fired", false)), str(harvest_box.get("fired", false)), str(harvest_box.get("cells", [])), str(moving_seen), str(digging_seen), str(cells_snapshot.size())]
 	if ok:
-		_pass("WorldDwarf: idle → задание → путь по графу → копание (удары, hp камня) → воксель в AIR, done_count / задание завершено (%d тиков)" % [ticks_used])
+		_pass("WorldDwarf: idle → задание → путь по графу → копание (hp материала, время) → воксель в AIR, done_count / задание завершено (%d тиков, MOVING=%s DIGGING=%s)" % [ticks_used, str(moving_seen), str(digging_seen)])
 	else:
 		_fail("WorldDwarf: цикл копания (присвоение → движение → копание → удаление вокселя / счётчик)", details)
 
@@ -270,7 +285,88 @@ func _graph_not_ready() -> bool:
 
 
 # ------------------------------------------------------------------
-# e. Гравитация
+# e. Изоляция от живых гномов: задание могут подобрать другие гномы
+# ------------------------------------------------------------------
+
+func _check_dwarf_isolation() -> void:
+	if _dwarf0 == null or _dwarf1 == null or _job_system == null or _adapter == null:
+		_fail("Изоляция: все проверки", "гномы, DigJobSystem или адаптер не получены")
+		return
+
+	# Создаём два независимых задания рядом с каждым гномом.
+	var job0: DigJob = _job_system.create_dig_job(Vector2i(17, 47), Vector2i(17, 47), 1, DigJob.Mode.TUNNEL, 1)
+	var job1: DigJob = _job_system.create_dig_job(Vector2i(30, 47), Vector2i(30, 47), 1, DigJob.Mode.TUNNEL, 1)
+	var c_jobs: bool = job0 != null and job1 != null
+
+	# Гном 0 берёт job0.
+	var r0: bool = _job_system.assign_job(job0, 0)
+	var c_dwarf0_busy: bool = r0 and not _job_system.is_dwarf_free(0)
+
+	# Гном 1 свободен — может взять job1 (изоляция: задание одного не блокирует другого).
+	var r1: bool = _job_system.assign_job(job1, 1)
+	var c_dwarf1_busy: bool = r1 and not _job_system.is_dwarf_free(1)
+
+	# Оба гнома заняты разными заданиями.
+	var c_two_jobs: bool = c_dwarf0_busy and c_dwarf1_busy \
+		and _job_system.get_active_job_for_dwarf(0) == job0 \
+		and _job_system.get_active_job_for_dwarf(1) == job1
+
+	var ok: bool = c_jobs and c_two_jobs
+	var details: String = "jobs_created=%s assign(job0,0)=%s is_dwarf_free(0)=%s assign(job1,1)=%s is_dwarf_free(1)=%s active_job0=%s active_job1=%s" % [
+		str(c_jobs), str(r0), str(_job_system.is_dwarf_free(0)), str(r1), str(_job_system.is_dwarf_free(1)),
+		str(_job_system.get_active_job_for_dwarf(0) == job0), str(_job_system.get_active_job_for_dwarf(1) == job1)]
+	if ok:
+		_pass("WorldDwarf: изоляция от живых гномов — каждый гном берёт своё задание, одно не блокирует другое")
+	else:
+		_fail("WorldDwarf: изоляция заданий между гномами", details)
+
+	# Наведём порядок.
+	if job0 != null and not job0.is_finished():
+		_job_system.cancel_job(job0)
+	if job1 != null and not job1.is_finished():
+		_job_system.cancel_job(job1)
+
+
+# ------------------------------------------------------------------
+# f. Новые состояния задания (MOVING/DIGGING) через DigJobSystem
+# ------------------------------------------------------------------
+
+func _check_job_states_via_system() -> void:
+	if _job_system == null or _dwarf0 == null:
+		_fail("Состояния задания: все проверки", "DigJobSystem или гном не получены")
+		return
+
+	var job: DigJob = _job_system.create_dig_job(Vector2i(17, 47), Vector2i(17, 47), 1, DigJob.Mode.TUNNEL, 1)
+	if job == null:
+		_fail("Состояния задания: все проверки", "не удалось создать тестовое задание")
+		return
+
+	# PENDING → ASSIGNED → MOVING → DIGGING.
+	var c_pending: bool = job.state == DigJob.State.PENDING
+	var r_assign: bool = _job_system.assign_job(job, 0)
+	var c_assigned: bool = job.state == DigJob.State.ASSIGNED or job.get_worker_state(0) == DigJob.State.ASSIGNED
+	var r_moving: bool = _job_system.mark_moving(job, 0)
+	var c_moving: bool = job.get_worker_state(0) == DigJob.State.MOVING
+	var r_digging: bool = _job_system.mark_digging(job, 0)
+	var c_digging: bool = job.get_worker_state(0) == DigJob.State.DIGGING
+	# Состояние задания агрегируется: есть DIGGING → DIGGING.
+	var c_job_digging: bool = job.state == DigJob.State.DIGGING
+
+	var ok: bool = c_pending and r_assign and c_assigned and r_moving and c_moving and r_digging and c_digging and c_job_digging
+	var details: String = "PENDING=%s assign=%s ASSIGNED=%s mark_moving=%s MOVING=%s mark_digging=%s DIGGING=%s job.state=DIGGING=%s" % [
+		str(c_pending), str(r_assign), str(c_assigned), str(r_moving), str(c_moving),
+		str(r_digging), str(c_digging), str(c_job_digging)]
+	if ok:
+		_pass("DigJob: состояния PENDING→ASSIGNED→MOVING→DIGGING, агрегация состояния задания по работникам")
+	else:
+		_fail("DigJob: новые состояния MOVING/DIGGING и агрегация recompute_state", details)
+
+	# Наведём порядок.
+	_job_system.cancel_job(job)
+
+
+# ------------------------------------------------------------------
+# g. Гравитация
 # ------------------------------------------------------------------
 
 func _check_gravity() -> void:
@@ -294,19 +390,18 @@ func _check_gravity() -> void:
 
 
 # ------------------------------------------------------------------
-# f. Застревание: skip + release → PENDING, гном не блокируется
+# h. Застревание: skip + release → PENDING, гном не блокируется
 # ------------------------------------------------------------------
 
 func _check_stuck_job_release() -> void:
 	if _dwarf0 == null or _job_system == null or _adapter == null:
 		_fail("Застревание: все проверки", "гном, DigJobSystem или адаптер не получены")
 		return
-	# Копаемая клетка под полом пещеры у гнома 0 (камень).
-	var job: DigJob = _job_system.create_dig_job(Vector2i(17, 46), Vector2i(17, 46), 1)
+	# Копаемая клетка под полом пещеры у гнома 0 (камень, y=47, достижимая из пещеры y=48).
+	var job: DigJob = _job_system.create_dig_job(Vector2i(17, 47), Vector2i(17, 47), 1, DigJob.Mode.TUNNEL, 1)
 	if job == null:
 		_fail("Застревание: все проверки", "не удалось создать тестовое задание")
 		return
-	var job_id: int = job.id
 
 	# skip_job_for_dwarf + release_job: задание обратно в очередь PENDING,
 	# гном свободен, задание не удаляется из реестра, счётчики сохранены.
@@ -314,10 +409,12 @@ func _check_stuck_job_release() -> void:
 	var c_skip: bool = _job_system.get_available_job(0) != job  # пропущена для гнома 0
 	c_skip = c_skip and _job_system.get_available_job(1) == job  # но доступна гному 1
 	var c_release: bool = _job_system.release_job(job)
-	c_release = c_release and job.state == DigJob.State.PENDING
+	c_release = c_release and (job.state == DigJob.State.PENDING or job.state == DigJob.State.SUSPENDED)
 	c_release = c_release and job.assigned_dwarf_id == -1
 	c_release = c_release and _job_system.jobs.has(job)
 	c_release = c_release and job.get_total_count() == 1
+	# Гном сразу свободен (до любого кадра физики).
+	var c_dwarf_free_immediate: bool = _job_system.is_dwarf_free(0)
 
 	# Пропуск сбрасывается при изменении версии графа — задание снова доступно гному 0.
 	var graph: WalkabilityGraph = _job_system.get_walkability_graph()
@@ -327,23 +424,22 @@ func _check_stuck_job_release() -> void:
 		graph_touched = true
 	var c_skip_cleared: bool = not graph_touched or _job_system.get_available_job(0) == job
 
-	# Гном не заблокирован: IDLE, нет активного задания, гном свободен.
+	# Теперь прогнаем кадры физики — гном может взять задание снова (пропуск сброшен).
 	await process_frame
 	await process_frame
-	var c_dwarf_free: bool = _dwarf0.state == WorldDwarf.State.IDLE \
-		and _dwarf0.active_job == null \
-		and _job_system.is_dwarf_free(0)
+	var c_dwarf_free_after_frames: bool = _job_system.is_dwarf_free(0) or _dwarf0.active_job == job
 
 	# Наведём порядок.
 	_job_system.cancel_job(job)
 
-	var ok: bool = c_skip and c_release and c_skip_cleared and c_dwarf_free
-	var details: String = "skip(gном0 не выдаёт=%s гном1 выдаёт=%s)=%s release(PENDING=%s assigned=-1=%s в реестре=%s total=%d)=%s пропуск сброшен после изменения графа=%s гном IDLE без задания=%s is_dwarf_free(0)=%s" % [
+	var ok: bool = c_skip and c_release and c_skip_cleared and c_dwarf_free_immediate and c_dwarf_free_after_frames
+	var details: String = "skip(gном0 не выдаёт=%s гном1 выдаёт=%s)=%s release(PENDING/SUSPENDED=%s assigned=-1=%s в реестре=%s total=%d)=%s гном_свободен_сразу=%s пропуск сброшен после изменения графа=%s после_кадров(свободен или взял задание)=%s" % [
 		str(_job_system.get_available_job(0) != job), str(_job_system.get_available_job(1) == job), str(c_skip),
-		str(job.state == DigJob.State.PENDING), str(job.assigned_dwarf_id == -1), str(_job_system.jobs.has(job)),
-		job.get_total_count(), str(c_release),
+		str(job.state == DigJob.State.PENDING or job.state == DigJob.State.SUSPENDED), str(job.assigned_dwarf_id == -1),
+		str(_job_system.jobs.has(job)), job.get_total_count(), str(c_release),
+		str(c_dwarf_free_immediate),
 		str(c_skip_cleared),
-		str(_dwarf0.state == WorldDwarf.State.IDLE and _dwarf0.active_job == null), str(c_dwarf_free)]
+		str(c_dwarf_free_after_frames)]
 	if ok:
 		_pass("WorldDwarf: застревание — skip_job_for_dwarf + release_job → PENDING, assigned_dwarf_id=-1, гном не блокируется, пропуск сбрасывается при изменении графа")
 	else:

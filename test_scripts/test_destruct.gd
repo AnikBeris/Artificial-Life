@@ -42,7 +42,7 @@ extends SceneTree
 ## В конце печатается итог "TOTAL: N checks, M failed".
 ## Процесс завершается кодом 0 (все проверки пройдены) или 1 (есть провалы).
 
-const VERSION: String = "0.8.0"
+const VERSION: String = "0.10.0"
 
 const PATH_MAIN_TSCN: String = "res://scenes/ui/main.tscn"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
@@ -60,6 +60,7 @@ const VOXEL_DENSE: int = MaterialDefs.DENSE
 const VOXEL_STONE: int = MaterialDefs.STONE
 const VOXEL_INDESTRUCTIBLE: int = MaterialDefs.INDESTRUCTIBLE
 const VOXEL_ORE: int = MaterialDefs.ORE
+const VOXEL_NORMAL: int = MaterialDefs.NORMAL
 const NO_MATERIAL: int = VoxelWorldAdapter.NO_MATERIAL
 
 # Физика и такт моделирования.
@@ -262,9 +263,11 @@ func _check_world_materials() -> void:
 	probes.append({"cell": Vector3i(108, 36, 1), "expect": VOXEL_ORE, "label": "руда (108,36,1)"})
 	probes.append({"cell": Vector3i(75, 61, 0), "expect": VOXEL_STONE, "label": "слой y=61 -> STONE"})
 	probes.append({"cell": Vector3i(75, 62, 0), "expect": VOXEL_DENSE, "label": "слой y=62 -> DENSE"})
-	probes.append({"cell": Vector3i(60, 77, 0), "expect": VOXEL_DENSE, "label": "слой y=77 -> DENSE"})
-	probes.append({"cell": Vector3i(60, 78, 0), "expect": VOXEL_SOFT, "label": "слой y=78 -> SOFT"})
-	probes.append({"cell": Vector3i(60, 93, 2), "expect": VOXEL_SOFT, "label": "верх (60,93,2) -> SOFT"})
+	probes.append({"cell": Vector3i(60, 77, 0), "expect": VOXEL_NORMAL, "label": "слой y=77 -> NORMAL"})
+	probes.append({"cell": Vector3i(60, 78, 0), "expect": VOXEL_NORMAL, "label": "слой y=78 -> NORMAL"})
+	probes.append({"cell": Vector3i(60, 93, 0), "expect": VOXEL_SOFT, "label": "верх (60,93,0) -> SOFT"})
+	probes.append({"cell": Vector3i(75, 62, 0), "expect": VOXEL_DENSE, "label": "слой y=62 -> DENSE"})
+	probes.append({"cell": Vector3i(75, 61, 0), "expect": VOXEL_STONE, "label": "слой y=61 -> STONE"})
 	var ok: bool = true
 	var details: String = ""
 	for entry in probes:
@@ -825,15 +828,49 @@ func _check_material_validation() -> void:
 	# Ячейка (10, 30, 0): y < 62, не в пещере, не в руде -> STONE.
 	var cell: Vector3i = Vector3i(10, 30, 0)
 	var before: int = _adapter.get_material(cell)
-	var r_neg: bool = _adapter.set_material(cell, -1) == false
-	var r_over: bool = _adapter.set_material(cell, 6) == false  # допустимы только 0..5
+	var r_neg: bool = _adapter.set_material(cell, -1) == false   # -1 недопустим
+	var r_normal: bool = _adapter.set_material(cell, 6) == true   # 6 = NORMAL допустим (v0.10.0)
 	var after: int = _adapter.get_material(cell)
-	var ok: bool = r_neg and r_over and after == before and before == VOXEL_STONE
+	var ok: bool = r_neg and r_normal and after == VOXEL_NORMAL and before == VOXEL_STONE
+	# get_hardness (целое) и get_dig_durability (float) для всех материалов.
+	var c_hard_soft: bool = MaterialDefs.get_hardness(VOXEL_SOFT) == 2
+	var c_hard_normal: bool = MaterialDefs.get_hardness(VOXEL_NORMAL) == 4
+	var c_hard_dense: bool = MaterialDefs.get_hardness(VOXEL_DENSE) == 7
+	var c_hard_stone: bool = MaterialDefs.get_hardness(VOXEL_STONE) == 12
+	var c_hard_ore: bool = MaterialDefs.get_hardness(VOXEL_ORE) == 12
+	var c_hard_air: bool = MaterialDefs.get_hardness(VOXEL_AIR) == 0
+	var c_hard_ind: bool = MaterialDefs.get_hardness(VOXEL_INDESTRUCTIBLE) == -1
+	var c_dur_soft: bool = MaterialDefs.get_dig_durability(VOXEL_SOFT) == 2.0
+	var c_dur_normal: bool = MaterialDefs.get_dig_durability(VOXEL_NORMAL) == 4.0
+	var c_dur_dense: bool = MaterialDefs.get_dig_durability(VOXEL_DENSE) == 7.0
+	var c_dur_stone: bool = MaterialDefs.get_dig_durability(VOXEL_STONE) == 12.0
+	var c_dur_ore: bool = MaterialDefs.get_dig_durability(VOXEL_ORE) == 12.0
+	var c_dur_air: bool = MaterialDefs.get_dig_durability(VOXEL_AIR) == 0.0
+	var c_dur_ind: bool = MaterialDefs.get_dig_durability(VOXEL_INDESTRUCTIBLE) == -1.0
+	ok = ok and c_hard_soft and c_hard_normal and c_hard_dense and c_hard_stone \
+		and c_hard_ore and c_hard_air and c_hard_ind \
+		and c_dur_soft and c_dur_normal and c_dur_dense and c_dur_stone \
+		and c_dur_ore and c_dur_air and c_dur_ind
+	# is_diggable: NORMAL копается, AIR и INDESTRUCTIBLE — нет.
+	var c_digg: bool = MaterialDefs.is_diggable(VOXEL_NORMAL) \
+		and not MaterialDefs.is_diggable(VOXEL_AIR) \
+		and not MaterialDefs.is_diggable(VOXEL_INDESTRUCTIBLE) \
+		and MaterialDefs.is_diggable(VOXEL_STONE)
+	ok = ok and c_digg
+	var details: String = "before=%d set(-1)==false=%s set(6)==true=%s after=%d; hardness SOFT=%d NORMAL=%d DENSE=%d STONE=%d ORE=%d AIR=%d IND=%d; dur SOFT=%.1f NORMAL=%.1f DENSE=%.1f STONE=%.1f ORE=%.1f AIR=%.1f IND=%.1f; is_diggable(NORMAL)=%s" % [
+		before, str(r_neg), str(r_normal), after,
+		MaterialDefs.get_hardness(VOXEL_SOFT), MaterialDefs.get_hardness(VOXEL_NORMAL),
+		MaterialDefs.get_hardness(VOXEL_DENSE), MaterialDefs.get_hardness(VOXEL_STONE),
+		MaterialDefs.get_hardness(VOXEL_ORE), MaterialDefs.get_hardness(VOXEL_AIR),
+		MaterialDefs.get_hardness(VOXEL_INDESTRUCTIBLE),
+		MaterialDefs.get_dig_durability(VOXEL_SOFT), MaterialDefs.get_dig_durability(VOXEL_NORMAL),
+		MaterialDefs.get_dig_durability(VOXEL_DENSE), MaterialDefs.get_dig_durability(VOXEL_STONE),
+		MaterialDefs.get_dig_durability(VOXEL_ORE), MaterialDefs.get_dig_durability(VOXEL_AIR),
+		MaterialDefs.get_dig_durability(VOXEL_INDESTRUCTIBLE), str(c_digg)]
 	if ok:
-		_pass("Валидация material: set_material(…, -1) и set_material(…, 6) возвращают false, клетка не изменилась")
+		_pass("Валидация material: set_material(…, -1) отвергнут, set_material(…, 6=NORMAL) принят, клетка стала NORMAL; get_hardness/get_dig_durability/is_diggable корректны")
 	else:
-		_fail("Валидация material: недопустимые ID отвергаются, клетка не меняется",
-			"before=%d set(-1)=%s set(6)=%s after=%d" % [before, str(r_neg), str(r_over), after])
+		_fail("Валидация material: недопустимые ID отвергаются, NORMAL=6 допустим, прочность/время копки корректны", details)
 
 
 # ------------------------------------------------------------------

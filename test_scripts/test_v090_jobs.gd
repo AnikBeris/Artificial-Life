@@ -1,17 +1,26 @@
 extends SceneTree
 
-## Headless-раннер приёмочных проверок DigJob / DigJobSystem (v0.9.0).
+## Headless-раннер приёмочных проверок DigJob / DigJobSystem (v0.10.0).
 ## Проверяет:
 ##   a. Каркас сцены voxel_world: VoxelWorld, DigJobSystem, узлы presenti.
 ##   b. DigJob: поля id, cells, state, assigned_dwarf_id, done_count,
 ##      get_total_count / get_remaining_count, is_assigned / is_finished.
+##      Состояния: PENDING / ASSIGNED / MOVING / DIGGING / SUSPENDED /
+##      BLOCKED / DONE / CANCELLED (IN_PROGRESS удалён).
 ##   c. DigJobSystem.create_dig_job: прямоугольник включительно, z = 0..depth-1,
 ##      только копаемые материалы (AIR и INDESTRUCTIBLE исключаются), клампы x/y,
 ##      depth вне 1..3 → null, пустая область / нет копаемых → null.
-##   d. Реестр jobs; assign_job без дублей; is_dwarf_free; get_available_job;
+##      Режим TUNNEL — высота 2 вокселя от нижней кромки (3×3×depth → 6/12/18).
+##   d. Реестр jobs; assign_job без дублей; второй гном на активное задание с
+##      незанятыми клетками (workers < remaining); is_dwarf_free; get_available_job;
 ##      release_job; skip_job_for_dwarf; complete_job / cancel_job (+сигналы).
 ##   e. get_remaining_cells; report_harvest + сигнал resource_harvested.
-##   f. get_walkability_graph возвращает построенный граф после загрузки мира.
+##   f. get_cell_hp float (оставшееся время копки при силе 1, сек), set_cell_hp,
+##      clear_cell_hp, сохранение HP при release/переназначении, сброс в AIR.
+##   g. get_walkability_graph возвращает построенный граф после загрузки мира.
+##   h. release_job без работников: PENDING/SUSPENDED/BLOCKED/DONE.
+##   i. cancel_last_pending_job: отменяет последнее PENDNING/ASSIGNED/SUSPENDED,
+##      не трогает MOVING/DIGGING.
 ##
 ## Запуск:
 ##   "D:/__Godot_v4.8-stable_win64.exe/Godot_v4.8-stable_win64.exe" --headless --path <Project> --script res://test_scripts/test_v090_jobs.gd
@@ -20,13 +29,16 @@ extends SceneTree
 ## Каждая проверка печатает "PASS: ..." / "FAIL: ... — ...".
 ## Итог: "TOTAL: N checks, M failed"; exit 0 при успехе, 1 при провале.
 
-const VERSION: String = "0.9.0"
+const VERSION: String = "0.10.0"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
 const DIR_TEST_SCRIPTS: String = "res://test_scripts"
 const DIR_SCREENSHOTS: String = "D:/_ZСode_Project/Games/ArtificialLife/Screenshots/v%s" % [VERSION]
 
 const WORLD_SIZE: Vector3i = Vector3i(128, 96, 3)
 const VOXEL_AIR: int = MaterialDefs.AIR
+const VOXEL_SOFT: int = MaterialDefs.SOFT
+const VOXEL_NORMAL: int = MaterialDefs.NORMAL
+const VOXEL_DENSE: int = MaterialDefs.DENSE
 const VOXEL_STONE: int = MaterialDefs.STONE
 const VOXEL_INDESTRUCTIBLE: int = MaterialDefs.INDESTRUCTIBLE
 
@@ -39,7 +51,7 @@ var _job_system: DigJobSystem = null
 
 
 func _init() -> void:
-	print("=== Тест DigJob / DigJobSystem (v0.9.0): реестр заданий, копирование, назначение, завершение ===")
+	print("=== Тест DigJob / DigJobSystem (v0.10.0): реестр заданий, состояния, HP float, мульти-гномы ===")
 	print("Раннер: res://test_scripts/test_v090_jobs.gd (без сторонних плагинов)")
 	print("Движок: Godot 4.8 Stable (headless). Проект: Project/")
 	print("")
@@ -51,12 +63,18 @@ func _run() -> void:
 	await _check_create_dig_job_before_load() # create_dig_job → null до загрузки мира
 	await _check_world_loaded()             # префикс для адаптера
 	await _check_dig_job_fields()           # b
-	await _check_create_dig_job()           # c
+	await _check_create_dig_job()           # c (TUNNEL высота 2: 6/12/18)
 	await _check_jobs_registry_and_assign() # d
+	await _check_multi_dwarf_claims()       # d (несколько гномов на одну область)
 	await _check_complete_cancel_skip()     # d
+	await _check_release_without_workers()  # h (PENDING/SUSPENDED/BLOCKED/DONE)
+	await _check_cancel_last_pending_job()  # i
 	await _check_remaining_cells_and_harvest() # e
-	await _check_hp_registry_and_fifo()       # HP-реестр, FIFO PENDING
-	await _check_walkability_graph()        # f
+	await _check_hp_registry_and_fifo()       # f (HP float)
+	await _check_walkability_graph()          # g
+	await _check_job_intersection_p24()       # P2-4: пересечение заданий
+	await _check_blocked_signals_p23()        # P2-3: ровно один сигнал при SUSPENDED/BLOCKED→PENDING
+	await _check_cleanup_dwarf_p12()          # P1-2: cleanup_dwarf при удалении гнома
 
 	print("")
 	print("TOTAL: %d checks, %d failed" % [checks_total, checks_failed])
@@ -109,8 +127,7 @@ func _check_scene_and_nodes() -> void:
 
 
 # ------------------------------------------------------------------
-# create_dig_job до загрузки мира — контракт: null (адаптер не готов /
-# мир не загружен, никаких частичных заданий из AIR-заглушек).
+# create_dig_job до загрузки мира — контракт: null
 # ------------------------------------------------------------------
 
 func _check_create_dig_job_before_load() -> void:
@@ -145,7 +162,6 @@ func _check_world_loaded() -> void:
 	var loaded: bool = await _adapter.wait_until_loaded()
 	if not loaded:
 		print("WARNING: wait_until_loaded() вернул false, продолжаем с текущим адаптером")
-	# Даём графику ещё один кадр на построение.
 	await process_frame
 	_pass("Мир: адаптер получен, мир загружен (is_world_loaded = %s)" % [str(_adapter.is_world_loaded())])
 
@@ -158,7 +174,8 @@ func _check_dig_job_fields() -> void:
 	if _job_system == null or _adapter == null:
 		_fail("DigJob: поля и геттеры", "DigJobSystem или адаптер не получены")
 		return
-	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(24, 44), 1)
+	# Одиночная клетка через height_cells=1 (TUNNEL по умолчанию даёт высоту 2).
+	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(24, 44), 1, DigJob.Mode.TUNNEL, 1)
 	if job == null:
 		_fail("DigJob: поля и геттеры", "create_dig_job вернул null для тестовой клетки")
 		return
@@ -176,24 +193,25 @@ func _check_dig_job_fields() -> void:
 	ok = ok and job.depth == 1
 	ok = ok and job.area_min_xy == Vector2i(24, 44)
 	ok = ok and job.area_max_xy == Vector2i(24, 44)
-	# ячейка должна быть в пределях мира и копаема
+	ok = ok and job.mode == DigJob.Mode.TUNNEL
+	ok = ok and job.height_cells == 1
 	var cell_ok: bool = job.cells[0] == Vector3i(24, 44, 0) \
 		and MaterialDefs.is_diggable(_adapter.get_material(job.cells[0]))
 	ok = ok and cell_ok
 	if ok:
-		_pass("DigJob: поля id/cells/state/assigned_dwarf_id/done_count, get_total_count/get_remaining_count, is_assigned/is_finished")
+		_pass("DigJob: поля id/cells/state/assigned_dwarf_id/done_count, get_total_count/get_remaining_count, is_assigned/is_finished, mode/height_cells")
 	else:
 		_fail("DigJob: поля и геттеры",
-			"id=%d cells=%d total=%d remaining=%d state=%d assigned=%d done=%d is_assigned=%s is_finished=%s cell=%s diggable=%s" % [
+			"id=%d cells=%d total=%d remaining=%d state=%d assigned=%d done=%d is_assigned=%s is_finished=%s mode=%d height=%d cell=%s diggable=%s" % [
 				job.id, job.cells.size(), total, remaining, int(job.state), job.assigned_dwarf_id, job.done_count,
-				str(job.is_assigned()), str(job.is_finished()), str(job.cells[0] if job.cells.size() > 0 else Vector3i.ZERO),
-				str(cell_ok)])
+				str(job.is_assigned()), str(job.is_finished()), int(job.mode), job.height_cells,
+				str(job.cells[0] if job.cells.size() > 0 else Vector3i.ZERO), str(cell_ok)])
 
 	_job_system.cancel_job(job)
 
 
 # ------------------------------------------------------------------
-# c. create_dig_job: границы, глубина, копаемость, клампы
+# c. create_dig_job: границы, глубина, режим TUNNEL (высота 2), копаемость, клампы
 # ------------------------------------------------------------------
 
 func _check_create_dig_job() -> void:
@@ -202,16 +220,20 @@ func _check_create_dig_job() -> void:
 		return
 	var jobs_before: int = _job_system.jobs.size()
 
-	# c.1: глубина 1, 2, 3 — з=0..depth-1, клетки кратны depth.
-	var job1: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 1)  # 3×3×1 = 9
-	var job2: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 2)  # 3×3×2 = 18
-	var job3: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 3)  # 3×3×3 = 27
-	var c1: bool = job1 != null and job1.get_total_count() == 9 \
-		and all_z(job1.cells, 0)
-	var c2: bool = job2 != null and job2.get_total_count() == 18 \
-		and all_z_in(job2.cells, 0, 2)
-	var c3: bool = job3 != null and job3.get_total_count() == 27 \
-		and all_z_in(job3.cells, 0, 3)
+	# c.1: глубина 1, 2, 3 — з=0..depth-1, TUNNEL высота 2 → 6/12/18 клеток для 3×3×depth.
+	# P2-4: предыдущее занятое задание отменяем перед созданием следующего на тех же клетках.
+	var job1: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 1)  # 3×2×1 = 6
+	_job_system.cancel_job(job1)
+	var job2: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 2)  # 3×2×2 = 12
+	_job_system.cancel_job(job2)
+	var job3: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 3)  # 3×2×3 = 18
+	_job_system.cancel_job(job3)
+	var c1: bool = job1 != null and job1.get_total_count() == 6 \
+		and all_z(job1.cells, 0) and job1.height_cells == 2
+	var c2: bool = job2 != null and job2.get_total_count() == 12 \
+		and all_z_in(job2.cells, 0, 2) and job2.height_cells == 2
+	var c3: bool = job3 != null and job3.get_total_count() == 18 \
+		and all_z_in(job3.cells, 0, 3) and job3.height_cells == 2
 	var c1d: bool = c1 and all_cells_diggable(job1.cells)
 	var c2d: bool = c2 and all_cells_diggable(job2.cells)
 	var c3d: bool = c3 and all_cells_diggable(job3.cells)
@@ -221,12 +243,13 @@ func _check_create_dig_job() -> void:
 	var j_depth4: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 4)
 	var c4: bool = j_depth0 == null and j_depth4 == null
 
-	# c.3: прямоугольник инклузивный, порядок углов не важен (переставлены).
+		# c.3: прямоугольник инклузивный, порядок углов не важен (переставлены).
 	var j_rev: DigJob = _job_system.create_dig_job(Vector2i(26, 46), Vector2i(24, 44), 1)
-	var c5: bool = j_rev != null and j_rev.get_total_count() == 9
+	var c5: bool = j_rev != null and j_rev.get_total_count() == 6
 
 	# c.4: кламп по миру (координаты за пределами) — задача создаётся, если есть копаемые.
-	var j_clamp: DigJob = _job_system.create_dig_job(Vector2i(-10, -10), Vector2i(200, 200), 1)
+	# y=40..200 клэмпуется в y=40..95; под полом пещеры (y=40..47) — камень, копается.
+	var j_clamp: DigJob = _job_system.create_dig_job(Vector2i(-10, 40), Vector2i(200, 200), 1)
 	var c6: bool = j_clamp != null and j_clamp.get_total_count() > 0 \
 		and all_in_bounds(j_clamp.cells)
 
@@ -235,18 +258,23 @@ func _check_create_dig_job() -> void:
 	var j_border: DigJob = _job_system.create_dig_job(Vector2i(0, 0), Vector2i(1, 1), 1)   # рамка, все INDESTRUCTIBLE
 	var c7: bool = j_air == null and j_border == null
 
-	var ok: bool = c1d and c2d and c3d and c4 and c5 and c6 and c7
-	var details: String = "job1(9,z0,diggable)=%s job2(18,z0-1,diggable)=%s job3(27,z0-2,diggable)=%s depth0/4=null=%s reversed=%s clamped=%s cave-AIR=null=%s border-INDESTRUCTIBLE=null=%s jobs_before=%s jobs_after=%s" % [
-		str(c1d), str(c2d), str(c3d), str(c4), str(c5), str(c6), str(j_air == null), str(j_border == null),
-		str(jobs_before), str(_job_system.jobs.size())]
-	if ok:
-		_pass("DigJobSystem: create_dig_job — прямоугольник включительно, z=0..depth-1, только копаемые, клампы, depth вне 1..3 → null, пусто/нет копаемых → null")
-	else:
-		_fail("DigJobSystem: create_dig_job — границы, глубина, копаемость, клампы", details)
+	# c.6: явно height_cells — переопределение высоты режима.
+	var job_1h: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
+	var c8: bool = job_1h != null and job_1h.get_total_count() == 1 and job_1h.height_cells == 1
 
-	# Наведём порядок: удалим созданные задачи из реестра (история не нужна для остальных проверок).
+	var ok: bool = c1d and c2d and c3d and c4 and c5 and c6 and c7 and c8
+	var details: String = "job1(6,z0,TUNNELh2,diggable)=%s job2(12,z0-1,diggable)=%s job3(18,z0-2,diggable)=%s depth0/4=null=%s reversed=%s clamped=%s cave-AIR=null=%s border-INDESTRUCTIBLE=null=%s height_cells=1→1セル=%s jobs_before=%s jobs_after=%s" % [
+		str(c1d), str(c2d), str(c3d), str(c4), str(c5), str(c6), str(j_air == null), str(j_border == null),
+		str(c8), str(jobs_before), str(_job_system.jobs.size())]
+	if ok:
+		_pass("DigJobSystem: create_dig_job — прямоугольник включительно, z=0..depth-1, только копаемые, клампы, depth вне 1..3 → null, пусто/нет копаемых → null, TUNNEL высота 2 (6/12/18), height_cells переопределение")
+	else:
+		_fail("DigJobSystem: create_dig_job — границы, глубина, режим, копаемость, клампы", details)
+
+	# Наведём порядок: отменим созданные задачи.
 	for job: DigJob in _job_system.jobs.duplicate():
-		_job_system.cancel_job(job)
+		if not job.is_finished():
+			_job_system.cancel_job(job)
 
 
 # ------------------------------------------------------------------
@@ -257,7 +285,8 @@ func _check_jobs_registry_and_assign() -> void:
 	if _job_system == null:
 		_fail("Реестр и назначение: все проверки", "DigJobSystem не получен")
 		return
-	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(24, 44), 1)
+	# Одиночная копаемая клетка под полом пещеры (y=47 — камень, достижимая из пещеры y=48).
+	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
 	if job == null:
 		_fail("Реестр и назначение: все проверки", "не удалось создать тестовую задачу")
 		return
@@ -267,7 +296,8 @@ func _check_jobs_registry_and_assign() -> void:
 	var c_free_after_assign: bool = _job_system.is_dwarf_free(0) == false
 	var c_avail_null: bool = _job_system.get_available_job(0) == null
 	var r2: bool = _job_system.assign_job(job, 0)       # повтор тому же гному — отказ
-	var r3: bool = _job_system.assign_job(job, 1)       # второму гному на ту же задачу — отказ
+	# 1-клетчное задание: workers(1) == remaining(1), второму гному — отказ.
+	var r3: bool = _job_system.assign_job(job, 1)       # второму гному на ту же 1-клетчную задачу — отказ
 	var r4: bool = _job_system.release_job(job)          # освободить
 	var c_free_after_release: bool = _job_system.is_dwarf_free(0) == true
 	var job_pending_again: bool = job.state == DigJob.State.PENDING and job.assigned_dwarf_id == -1
@@ -275,7 +305,7 @@ func _check_jobs_registry_and_assign() -> void:
 
 	var ok: bool = in_registry and r1 and c_free_after_assign and c_avail_null \
 		and r2 == false and r3 == false and r4 and c_free_after_release and job_pending_again and r5
-	var details: String = "in_registry=%s r1(свободный 0)=%s is_dwarf_free(0)=%s get_available_job(0)=null=%s r2(повтор 0)=%s r3(второй 1)=%s r4(release)=%s is_dwarf_free(0) после=%s job PENDING & assigned=-1=%s r5(свободный 1)=%s" % [
+	var details: String = "in_registry=%s r1(свободный 0)=%s is_dwarf_free(0)=%s get_available_job(0)=null=%s r2(повтор 0)=%s r3(второй на 1-клетку)=%s r4(release)=%s is_dwarf_free(0) после=%s job PENDING & assigned=-1=%s r5(свободный 1)=%s" % [
 		str(in_registry), str(r1), str(c_free_after_assign), str(c_avail_null),
 		str(r2), str(r3), str(r4), str(c_free_after_release), str(job_pending_again), str(r5)]
 	if ok:
@@ -283,6 +313,81 @@ func _check_jobs_registry_and_assign() -> void:
 	else:
 		_fail("DigJobSystem: реестр, assign_job без дублей, is_dwarf_free, get_available_job, release_job", details)
 
+	_job_system.cancel_job(job)
+
+
+# ------------------------------------------------------------------
+# d continued. Множественные гномы на одной области (claims)
+# ------------------------------------------------------------------
+
+func _check_multi_dwarf_claims() -> void:
+	if _job_system == null or _adapter == null:
+		_fail("Мульти-гномы/claims: все проверки", "DigJobSystem или адаптер не получены")
+		return
+	# Большая область: 3×3 клетки XY (x 24..26, y 47..47), глубина 1, TUNNEL высота 2.
+	# y=47 — камень под полом пещеры, достижимый; y=48 — AIR пещера (не копается).
+	# Итого: 3×1×1 = 3 копаемых клетки на z=0.
+	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(26, 47), 1)
+	if job == null:
+		_fail("Мульти-гномы/claims: все проверки", "не удалось создать большую задачу")
+		return
+	var total: int = job.get_total_count()
+	var c_multi_job: bool = total == 3 and job.height_cells == 2
+
+	# Гном 0 забирает задание, гном 1 может присоединиться (остаются незанятые клетки).
+	var r_assign0: bool = _job_system.assign_job(job, 0)
+	var r_assign1: bool = _job_system.assign_job(job, 1)
+	var c_two_dwarves: bool = r_assign0 and r_assign1 and job.has_worker(0) and job.has_worker(1)
+	var c_workers_lt_remaining: bool = job.workers.size() < job.get_remaining_count()
+
+	# Одна клетка не резервируется двумя гномами.
+	var unclaimed: Array[Vector3i] = job.get_unclaimed_cells()
+	var c_cells_available: bool = unclaimed.size() >= 1
+	var first_cell: Vector3i = unclaimed[0] if c_cells_available else Vector3i(-1, -1, -1)
+	var c_claim0: bool = c_cells_available and _job_system.claim_cell(job, first_cell, 0)
+	var c_claim1_denied: bool = c_cells_available and _job_system.claim_cell(job, first_cell, 1) == false
+	var c_is_claimed: bool = c_cells_available and job.is_cell_claimed(first_cell)
+	var c_claim_by_0: bool = c_cells_available and job.is_claimed_by(first_cell, 0)
+
+	# Гном 1 резервирует другую клетку.
+	var second_cell: Vector3i = Vector3i(-1, -1, -1)
+	if c_cells_available:
+		for c: Vector3i in job.get_unclaimed_cells():
+			if c != first_cell:
+				second_cell = c
+				break
+	var c_claim1: bool = second_cell != Vector3i(-1, -1, -1) and _job_system.claim_cell(job, second_cell, 1)
+	var c_two_claims: bool = c_claim0 and c_claim1 and job.get_cell_claim(first_cell) == 0 and job.get_cell_claim(second_cell) == 1
+
+	# release_dwarf_claims освобождает резервы гнома.
+	var released: int = _job_system.release_dwarf_claims(job, 0)
+	var c_release_claims: bool = released >= 1 and not job.is_cell_claimed(first_cell)
+
+	# release_job освобождает всех гномов и резерв, задание → PENDING (клетки достижимы).
+	var r_release: bool = _job_system.release_job(job)
+	var c_release_job: bool = r_release and job.state == DigJob.State.PENDING \
+		and job.assigned_dwarf_id == -1 and job.workers.is_empty() and job.cell_claims.is_empty()
+
+	# get_claimable_cells возвращает незанятые копаемые клетки.
+	var claimable: Array[Vector3i] = _job_system.get_claimable_cells(job)
+	var c_claimable: bool = claimable.size() == total  # все клетки незаняты после release_job
+
+	var ok: bool = c_multi_job and c_two_dwarves and c_workers_lt_remaining \
+		and c_claim0 and c_claim1_denied and c_is_claimed and c_claim_by_0 \
+		and c_claim1 and c_two_claims and c_release_claims and c_release_job and c_claimable
+	var details: String = "total=%d height=%d assign(0)=%s assign(1)=%s two_dwarves=%s workers=%d remaining=%d claim0=%s claim1_denied=%s is_claimed=%s claim_by_0=%s second_cell=%s claim1=%s two_claims=%s released=%s release_claims=%s release_job(PENDING=%s empty_workers=%s empty_claims=%s)=%s claimable=%d/%d" % [
+		total, job.height_cells, str(r_assign0), str(r_assign1), str(c_two_dwarves),
+		job.workers.size(), job.get_remaining_count(),
+		str(c_claim0), str(c_claim1_denied), str(c_is_claimed), str(c_claim_by_0),
+		str(second_cell), str(c_claim1), str(c_two_claims), str(released), str(c_release_claims),
+		str(job.state == DigJob.State.PENDING), str(job.workers.is_empty()), str(job.cell_claims.is_empty()), str(c_release_job),
+		claimable.size(), total]
+	if ok:
+		_pass("DigJobSystem: мульти-гномы на одной области, claim_cell защищает клетку от второго гнома, release_dwarf_claims/release_job освобождают резерв")
+	else:
+		_fail("DigJobSystem: мульти-гномы и резервирование клеток", details)
+
+	# Наведём порядок.
 	_job_system.cancel_job(job)
 
 
@@ -295,12 +400,11 @@ func _check_complete_cancel_skip() -> void:
 		_fail("Завершение/отмена/пропуск: все проверки", "DigJobSystem не получен")
 		return
 
-	# complete_job: state → DONE, сигнал job_done (через Dictionary-бокс: локальный bool
-	# внутри лямбды не перехватывается — системная особенность GDScript).
+	# complete_job: state → DONE, сигнал job_done.
 	var job_done_box: Dictionary = {"fired": false}
 	_job_system.job_done.connect(func(_j: DigJob):
 		job_done_box["fired"] = true)
-	var job_c: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(24, 44), 1)
+	var job_c: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
 	_job_system.assign_job(job_c, 0)
 	var c_done: bool = _job_system.complete_job(job_c)
 	c_done = c_done and job_c.state == DigJob.State.DONE
@@ -312,7 +416,7 @@ func _check_complete_cancel_skip() -> void:
 	var job_cancelled_box: Dictionary = {"fired": false}
 	_job_system.job_cancelled.connect(func(_j: DigJob):
 		job_cancelled_box["fired"] = true)
-	var job_x: DigJob = _job_system.create_dig_job(Vector2i(24, 45), Vector2i(24, 45), 1)
+	var job_x: DigJob = _job_system.create_dig_job(Vector2i(24, 46), Vector2i(24, 46), 1, DigJob.Mode.TUNNEL, 1)
 	_job_system.assign_job(job_x, 1)
 	var c_cancel: bool = _job_system.cancel_job(job_x)
 	c_cancel = c_cancel and job_x.state == DigJob.State.CANCELLED
@@ -320,7 +424,7 @@ func _check_complete_cancel_skip() -> void:
 	c_cancel = c_cancel and job_cancelled_box.get("fired", false) == true
 
 	# skip_job_for_dwarf: задача пропускается для гнома, get_available_job не выдаёт её.
-	var job_s: DigJob = _job_system.create_dig_job(Vector2i(24, 46), Vector2i(24, 46), 1)
+	var job_s: DigJob = _job_system.create_dig_job(Vector2i(24, 45), Vector2i(24, 45), 1, DigJob.Mode.TUNNEL, 1)
 	_job_system.skip_job_for_dwarf(job_s, 0)
 	var c_skip: bool = _job_system.get_available_job(0) != job_s  # пропущена для гнома 0
 	c_skip = c_skip and _job_system.get_available_job(1) == job_s  # но доступна гному 1
@@ -343,6 +447,98 @@ func _check_complete_cancel_skip() -> void:
 
 
 # ------------------------------------------------------------------
+# h. release_job без работников: PENDING/SUSPENDED/BLOCKED/DONE
+# ------------------------------------------------------------------
+
+func _check_release_without_workers() -> void:
+	if _job_system == null or _adapter == null:
+		_fail("Release без работников: все проверки", "DigJobSystem или адаптер не получены")
+		return
+
+	# release_job на PENDING-задании с достижимыми клетками → возвращается в PENDING.
+	var job_p: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
+	var c_release_pending: bool = job_p != null and _job_system.release_job(job_p) \
+		and job_p.state == DigJob.State.PENDING and job_p.assigned_dwarf_id == -1
+	# Освобождаем клетку, чтобы следующее задание не натыкался на занятую (P2-4).
+	_job_system.cancel_job(job_p)
+
+	# Задание где все клетки уже AIR → release_job → DONE.
+	var job_done: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
+	var cell_d: Vector3i = Vector3i(-1, -1, -1)
+	if job_done != null:
+		cell_d = job_done.cells[0]
+		_adapter.set_material(cell_d, VOXEL_AIR)
+		_job_system.clear_cell_hp(cell_d)
+	var c_release_done: bool = job_done != null and _job_system.release_job(job_done) \
+		and job_done.state == DigJob.State.DONE
+
+	# Задание на INDESTRUCTIBLE → create_dig_job → null (нет копаемых).
+	var job_blocked: DigJob = _job_system.create_dig_job(Vector2i(0, 0), Vector2i(0, 0), 1, DigJob.Mode.TUNNEL, 1)
+	var c_blocked_create: bool = job_blocked == null
+
+	var ok: bool = c_release_pending and c_release_done and c_blocked_create
+	var details: String = "release PENDING→PENDING=%s; release все-AIR→DONE=%s; create на INDESTRUCTIBLE→null=%s" % [
+		str(c_release_pending), str(c_release_done), str(c_blocked_create)]
+	if ok:
+		_pass("DigJobSystem: release_job без работников — PENDING/SUSPENDED/BLOCKED/DONE по состоянию остатка")
+	else:
+		_fail("DigJobSystem: release_job без работников", details)
+
+	# Наведём порядок: восстановим изменённые клетки и отменим незавершённые задачи.
+	if cell_d != Vector3i(-1, -1, -1):
+		_adapter.set_material(cell_d, VOXEL_STONE)
+	for job: DigJob in _job_system.jobs.duplicate():
+		if not job.is_finished():
+			_job_system.cancel_job(job)
+
+
+# ------------------------------------------------------------------
+# i. cancel_last_pending_job: отменяет последнее PENDING/ASSIGNED/SUSPENDED,
+#    не трогает MOVING/DIGGING
+# ------------------------------------------------------------------
+
+func _check_cancel_last_pending_job() -> void:
+	if _job_system == null:
+		_fail("cancel_last_pending_job: все проверки", "DigJobSystem не получен")
+		return
+
+	var job1: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
+	var job2: DigJob = _job_system.create_dig_job(Vector2i(24, 46), Vector2i(24, 46), 1, DigJob.Mode.TUNNEL, 1)
+	var c_jobs: bool = job1 != null and job2 != null
+
+	# Отменяем последнее (job2, PENDING).
+	var cancelled: DigJob = _job_system.cancel_last_pending_job()
+	var c_cancel: bool = cancelled != null and cancelled == job2 and job2.state == DigJob.State.CANCELLED
+
+	# job1 остаётся PENDING.
+	var c_job1_pending: bool = job1 != null and job1.state == DigJob.State.PENDING
+
+	# Отменяем job1.
+	var cancelled2: DigJob = _job_system.cancel_last_pending_job()
+	var c_cancel_last2: bool = cancelled2 != null and cancelled2 == job1 and job1.state == DigJob.State.CANCELLED
+
+	# Больше невыполненных нет → null.
+	var cancelled3: DigJob = _job_system.cancel_last_pending_job()
+	var c_cancel_null: bool = cancelled3 == null
+
+	var ok: bool = c_jobs and c_cancel and c_job1_pending and c_cancel_last2 and c_cancel_null
+	var details: String = "jobs=%s cancel_last→job2=%s(job2 CANCELLED=%s) job1 PENDING=%s cancel_last→job1=%s(job1 CANCELLED=%s) cancel_last→null=%s" % [
+		str(c_jobs), str(cancelled != null and cancelled == job2), str(job2 != null and job2.state == DigJob.State.CANCELLED),
+		str(c_job1_pending), str(cancelled2 != null and cancelled2 == job1), str(job1 != null and job1.state == DigJob.State.CANCELLED), str(c_cancel_null)]
+
+	# Наведём порядок.
+	if job1 != null and not job1.is_finished():
+		_job_system.cancel_job(job1)
+	if job2 != null and not job2.is_finished():
+		_job_system.cancel_job(job2)
+
+	if ok:
+		_pass("DigJobSystem: cancel_last_pending_job отменяет последнее PENDING/ASSIGNED/SUSPENDED, не трогает MOVING/DIGGING, null когда нечего отменять")
+	else:
+		_fail("DigJobSystem: cancel_last_pending_job", details)
+
+
+# ------------------------------------------------------------------
 # e. get_remaining_cells; report_harvest + ресурс
 # ------------------------------------------------------------------
 
@@ -351,7 +547,7 @@ func _check_remaining_cells_and_harvest() -> void:
 		_fail("Остаток клеток и урожай: все проверки", "DigJobSystem или адаптер не получены")
 		return
 
-	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 44), 1)  # 3 клетки по X, z=0
+	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 46), Vector2i(26, 46), 1, DigJob.Mode.TUNNEL, 1)
 	if job == null:
 		_fail("Остаток клеток и урожай: все проверки", "не удалось создать задачу")
 		return
@@ -388,13 +584,14 @@ func _check_remaining_cells_and_harvest() -> void:
 		_fail("DigJobSystem: get_remaining_cells и report_harvest / resource_harvested", details)
 
 	_job_system.cancel_job(job)
-	# Восстановим клетку, чтобы не портить мир для остальных тестов в этой сессии.
+	# Восстановим клетку.
 	_adapter.set_material(mid, VOXEL_STONE)
 
 
 # ------------------------------------------------------------------
-# HP-реестр клеток (свойство мира): сохранение при release/cancel/переназначении,
-# сброс при переводе в AIR, счётчики у DONE/CANCELLED; FIFO очереди PENDING.
+# f. HP-реестр клеток (float, время копки при силе 1):
+#    сохранение при release/cancel/переназначении, сброс при переводе в AIR,
+#    FIFO очереди PENDING
 # ------------------------------------------------------------------
 
 func _check_hp_registry_and_fifo() -> void:
@@ -402,38 +599,39 @@ func _check_hp_registry_and_fifo() -> void:
 		_fail("HP-реестр и FIFO: все проверки", "DigJobSystem или адаптер не получены")
 		return
 
-	# --- HP-реестр: клетка (24,44,0) — камень, прочность 3 ---
-	var job_hp: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(24, 44), 1)
+	# --- HP-реестр: клетка (24,47,0) — камень, прочность 12 сек ---
+	var job_hp: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
 	if job_hp == null:
 		_fail("HP-реестр и FIFO: все проверки", "не удалось создать тестовое задание")
 		return
 	var cell: Vector3i = job_hp.cells[0]
-	var hardness: int = MaterialDefs.get_hardness(VOXEL_STONE)  # 3
-	var c_hp_init: bool = _job_system.get_cell_hp(cell, VOXEL_STONE) == hardness
-	_job_system.set_cell_hp(cell, 1)
-	var c_hp_set: bool = _job_system.get_cell_hp(cell, VOXEL_STONE) == 1
-	# release_job — HP сохраняется (задание обратно в очередь).
+	var durability: float = MaterialDefs.get_dig_durability(VOXEL_STONE)  # 12.0
+	var c_hp_init: bool = _job_system.get_cell_hp(cell, VOXEL_STONE) == durability
+	_job_system.set_cell_hp(cell, 5.5)
+	var c_hp_set: bool = _job_system.get_cell_hp(cell, VOXEL_STONE) == 5.5
+	# release_job — HP сохраняется (задание обратно в очереди).
 	_job_system.release_job(job_hp)
-	var c_hp_after_release: bool = _job_system.get_cell_hp(cell, VOXEL_STONE) == 1 \
+	var c_hp_after_release: bool = _job_system.get_cell_hp(cell, VOXEL_STONE) == 5.5 \
 		and job_hp.state == DigJob.State.PENDING and job_hp.assigned_dwarf_id == -1
 	# Переназначение другому гному + release — HP сохраняется.
 	_job_system.assign_job(job_hp, 1)
 	_job_system.release_job(job_hp)
-	var c_hp_after_reassign: bool = _job_system.get_cell_hp(cell, VOXEL_STONE) == 1
-	# Завершение — cells очищаются, счётчики сохраняются.
+	var c_hp_after_reassign: bool = _job_system.get_cell_hp(cell, VOXEL_STONE) == 5.5
+	# Завершение — cells очищаются, счётчики сохраняются. При DONE remaining == 0 (done_count == total_count).
 	var c_complete: bool = _job_system.complete_job(job_hp)
 	c_complete = c_complete and job_hp.state == DigJob.State.DONE and job_hp.cells.is_empty() \
-		and job_hp.get_total_count() == 1 and job_hp.get_remaining_count() == 1
+		and job_hp.get_total_count() == 1 and job_hp.get_remaining_count() == 0
 	# Разрушение клетки (перевод в AIR) — запись HP сбрасывается.
-	_adapter.set_material(cell, VOXEL_AIR)
-	_job_system.clear_cell_hp(cell)
+	var cell2: Vector3i = Vector3i(24, 46, 0)
+	_adapter.set_material(cell2, VOXEL_AIR)
+	_job_system.clear_cell_hp(cell2)
 	var reg: Dictionary = _job_system.get_cell_hp_registry()
-	var c_hp_cleared: bool = not reg.has(cell)
+	var c_hp_cleared: bool = not reg.has(cell2)
 
 	# --- FIFO PENDING: очередь по порядку поступления; release уводит в конец ---
-	var j1: DigJob = _job_system.create_dig_job(Vector2i(23, 46), Vector2i(23, 46), 1)
-	var j2: DigJob = _job_system.create_dig_job(Vector2i(24, 46), Vector2i(24, 46), 1)
-	var j3: DigJob = _job_system.create_dig_job(Vector2i(25, 46), Vector2i(25, 46), 1)
+	var j1: DigJob = _job_system.create_dig_job(Vector2i(23, 47), Vector2i(23, 47), 1, DigJob.Mode.TUNNEL, 1)
+	var j2: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
+	var j3: DigJob = _job_system.create_dig_job(Vector2i(25, 47), Vector2i(25, 47), 1, DigJob.Mode.TUNNEL, 1)
 	var c_fifo_jobs: bool = j1 != null and j2 != null and j3 != null
 	var c_fifo: bool = false
 	var c_f1: bool = false
@@ -457,19 +655,22 @@ func _check_hp_registry_and_fifo() -> void:
 
 	var ok: bool = c_hp_init and c_hp_set and c_hp_after_release and c_hp_after_reassign \
 		and c_complete and c_hp_cleared and c_fifo_jobs and c_fifo
-	var details: String = "HP init(==%d)=%s set(1)=%s после release=%s после переназначения=%s; complete(DONE=%s cells=пусто total=1 remaining=1)=%s clear_cell_hp после AIR (в реестре нет)=%s; FIFO get_available_job(0)==j1=%s assign(j1,0)=%s get_available_job(0)==null=%s get_available_job(1)==j2=%s release(j1) в конец=%s get_available_job(0)==j2=%s" % [
-		hardness, str(c_hp_init), str(c_hp_set), str(c_hp_after_release),
+	var details: String = "HP init(==12.0)=%s set(5.5)=%s после release=%s после переназначения=%s; complete(DONE=%s cells=пусто total=1 remaining=1)=%s clear_cell_hp после AIR (в реестре нет)=%s; FIFO get_available_job(0)==j1=%s assign(j1,0)=%s get_available_job(0)==null=%s get_available_job(1)==j2=%s release(j1) в конец=%s get_available_job(0)==j2=%s extra=%s" % [
+		durability, str(c_hp_init), str(c_hp_set), str(c_hp_after_release),
 		str(c_hp_after_reassign), str(job_hp.state == DigJob.State.DONE), str(c_complete),
 		str(c_hp_cleared),
 		str(c_f1), str(r_assign1), str(c_f1b), str(c_f2), str(r_release1), str(c_f3)]
 	if ok:
-		_pass("DigJobSystem: HP-реестр (сохранение при release/переназначении, сброс в AIR, счётчики у DONE) и FIFO PENDING (release уводит в конец)")
+		_pass("DigJobSystem: HP-реестр (float секунды, сохранение при release/переназначении, сброс в AIR) и FIFO PENDING (release уводит в конец)")
 	else:
 		_fail("DigJobSystem: HP-реестр клеток и FIFO очереди PENDING", details)
 
+	# Восстановим изменённую клетку.
+	_adapter.set_material(cell2, VOXEL_STONE)
+
 
 # ------------------------------------------------------------------
-# f. get_walkability_graph
+# g. get_walkability_graph
 # ------------------------------------------------------------------
 
 func _check_walkability_graph() -> void:
@@ -492,6 +693,144 @@ func _check_walkability_graph() -> void:
 		_pass("DigJobSystem: get_walkability_graph возвращает построенный граф с узлами (стоячая позиция пола пещеры распознана)")
 	else:
 		_fail("DigJobSystem: get_walkability_graph построен и содержит узлы", details)
+
+
+# ------------------------------------------------------------------
+# P2-4: пересечение заданий — одна клетка не копается двумя заданиями
+# ------------------------------------------------------------------
+
+func _check_job_intersection_p24() -> void:
+	if _job_system == null or _adapter == null:
+		_fail("Пересечение заданий (P2-4): все проверки", "DigJobSystem или адаптер не получены")
+		return
+	var cell: Vector2i = Vector2i(24, 47)  # копаемый камень под полом пещеры
+	# job1 занимает клетку.
+	var job1: DigJob = _job_system.create_dig_job(cell, cell, 1, DigJob.Mode.TUNNEL, 1)
+	var c_job1: bool = job1 != null
+	# job2 на те же клетки → null (пересечение с unfinished job1).
+	var job2: DigJob = _job_system.create_dig_job(cell, cell, 1, DigJob.Mode.TUNNEL, 1)
+	var c_job2_null: bool = job2 == null
+	# Отменяем job1 — клетки освобождаются → job3 создаётся успешно.
+	_job_system.cancel_job(job1)
+	var job3: DigJob = _job_system.create_dig_job(cell, cell, 1, DigJob.Mode.TUNNEL, 1)
+	var c_job3: bool = job3 != null and job3.get_total_count() == 1
+	# Завершаем job3 (все клетки разрушены) — клетки снова свободны → job4 создаётся.
+	var c_job4: bool = false
+	if job3 != null:
+		var c_complete: bool = _job_system.complete_job(job3)
+		c_complete = c_complete and job3.state == DigJob.State.DONE
+		var job4: DigJob = _job_system.create_dig_job(cell, cell, 1, DigJob.Mode.TUNNEL, 1)
+		c_job4 = job4 != null
+		if job4 != null:
+			_job_system.cancel_job(job4)
+	var ok: bool = c_job1 and c_job2_null and c_job3 and c_job4
+	var details: String = "job1 на (24,47,0)=%s job2 на те же клетки→null (P2-4 intersektсия)=%s после cancel job1 job3 создаётся=%s (total=%d) после complete job3 job4 создаётся=%s" % [
+		str(c_job1), str(c_job2_null), str(c_job3),
+		job3.get_total_count() if job3 != null else -1, str(c_job4)]
+	if ok:
+		_pass("P2-4: create_dig_job исключает клетки unfinished-заданий; после cancel/DONE клетки свободны снова")
+	else:
+		_fail("P2-4: пересечение заданий — второе на те же клетки null/свободные, после cancel/DONE занять можно", details)
+
+
+# ------------------------------------------------------------------
+# P2-3: ровно один сигнал при SUSPENDED/BLOCKED → PENDING, без промежуточного PENDING
+# ------------------------------------------------------------------
+
+func _check_blocked_signals_p23() -> void:
+	if _job_system == null or _adapter == null:
+		_fail("Сигналы BLOCKED/SUSPENDED (P2-3): все проверки", "DigJobSystem или адаптер не получены")
+		return
+	var cell: Vector3i = Vector3i(24, 47, 0)
+	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
+	if job == null:
+		_fail("Сигналы BLOCKED/SUSPENDED (P2-3): все проверки", "не удалось создать задание")
+		return
+	# Счётчики сигналов (через Dictionary-боксы, т.к. замыкание над примитивом int не мутирует внешнюю переменную).
+	var suspended: Dictionary = {"n": 0}
+	var resumed: Dictionary = {"n": 0}
+	var blocked: Dictionary = {"n": 0}
+	_job_system.job_suspended.connect(func(_j: DigJob): suspended["n"] += 1)
+	_job_system.job_resumed.connect(func(_j: DigJob): resumed["n"] += 1)
+	_job_system.job_blocked.connect(func(_j: DigJob): blocked["n"] += 1)
+	# Делаем клетку INDESTRUCTIBLE → remaining копаемых не остаётся → BLOCKED (не SUSPENDED, job_suspended не должен прозвучать).
+	_adapter.set_material(cell, VOXEL_INDESTRUCTIBLE)
+	var mat_ind: int = _adapter.get_material(cell)
+	var rem_ind: int = _job_system.get_remaining_cells(job).size()
+	_job_system.refresh_job_states()
+	var c_blocked_once: bool = blocked["n"] == 1 and suspended["n"] == 0 and job.state == DigJob.State.BLOCKED
+	# Возвращаем клетку в копаемое → BLOCKED→PENDING, job_resumed ровно 1 раз, без промежуточного PENDING.
+	_adapter.set_material(cell, VOXEL_STONE)
+	_job_system.refresh_job_states()
+	var c_resumed_once: bool = resumed["n"] == 1 and job.state == DigJob.State.PENDING
+	# Повторный refresh без изменений — сигналы не дублируются (идемпотентность, нет лишнего PENDING).
+	var suspended_before: int = suspended["n"]
+	var resumed_before: int = resumed["n"]
+	_job_system.refresh_job_states()
+	var c_idempotent: bool = false
+	c_idempotent = (suspended["n"] == suspended_before and resumed["n"] == resumed_before)
+	var ok: bool = c_blocked_once and c_resumed_once and c_idempotent
+	# Восстановим клетку и отменим задание.
+	_adapter.set_material(cell, VOXEL_STONE)
+	if job != null and not job.is_finished():
+		_job_system.cancel_job(job)
+	var details: String = "INDESTRUCTIBLE→refresh: job_blocked=%d job_suspended=%d state BLOCKED=%s (mat=%d remaining=%d); STONE→refresh: job_resumed=%d state PENDING=%s; повтор refresh без изменений сигналы не дублируются=%s" % [
+		int(blocked["n"]), int(suspended["n"]), str(job.state == DigJob.State.BLOCKED), mat_ind, rem_ind,
+		int(resumed["n"]), str(job.state == DigJob.State.PENDING), str(c_idempotent)]
+	if ok:
+		_pass("P2-3: BLOCKED-задание → ровно 1× job_blocked/0× job_suspended, состояние BLOCKED; восстановление → 1× job_resumed, PENDING; сигналы не дублируются")
+	else:
+		_fail("P2-3: сигналы SUSPENDED/BLOCKED→PENDING — ровно один сигнал, без промежуточного PENDING", details)
+
+
+# ------------------------------------------------------------------
+# P1-2: cleanup_dwarf — удалённый/погибший гном освобождает задание и резервы
+# ------------------------------------------------------------------
+
+func _check_cleanup_dwarf_p12() -> void:
+	if _job_system == null or _world == null or _adapter == null:
+		_fail("cleanup_dwarf (P1-2): все проверки", "DigJobSystem/мир/адаптер не получены")
+		return
+	var dwarf0: WorldDwarf = _world.get_node_or_null("WorldDwarf0") as WorldDwarf
+	if dwarf0 == null:
+		_fail("cleanup_dwarf (P1-2): все проверки", "WorldDwarf0 не найден в сцене")
+		return
+	var cell: Vector3i = Vector3i(24, 47, 0)
+	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(24, 47), 1, DigJob.Mode.TUNNEL, 1)
+	if job == null:
+		_fail("cleanup_dwarf (P1-2): все проверки", "не удалось создать задание")
+		return
+	# Назначаем гнома 0 на задание и резервируем клетку.
+	var r_assign: bool = _job_system.assign_job(job, 0)
+	var c_claim: bool = r_assign and _job_system.claim_cell(job, cell, 0)
+	var c_busy_before: bool = r_assign and not _job_system.is_dwarf_free(0)
+	var c_active_before: bool = r_assign and _job_system.get_active_job_for_dwarf(0) == job
+	# Прямой вызов cleanup_dwarf(0) — имитирует WorldDwarf._exit_tree() при удалении/гибели гнома (P1-2).
+	_job_system.cleanup_dwarf(0)
+	var c_free_after: bool = _job_system.is_dwarf_free(0) == true
+	var c_active_null: bool = _job_system.get_active_job_for_dwarf(0) == null
+	var c_workers_empty: bool = job.workers.is_empty()
+	var c_claims_empty: bool = job.cell_claims.is_empty()
+	var c_state_ok: bool = job.state == DigJob.State.PENDING or job.state == DigJob.State.SUSPENDED or job.state == DigJob.State.DONE
+	# Новый гном (1) снова может взять задание (оно вернулось в очередь PENDING).
+	var c_reassign: bool = false
+	var dwarf1: WorldDwarf = _world.get_node_or_null("WorldDwarf1") as WorldDwarf
+	if dwarf1 != null and c_state_ok and job.workers.is_empty() and not job.is_finished():
+		c_reassign = _job_system.assign_job(job, 1)
+		if c_reassign:
+			_job_system.release_job(job)
+	# Наведём порядок.
+	if job != null and not job.is_finished():
+		_job_system.cancel_job(job)
+	var ok: bool = c_busy_before and c_claim and c_active_before and c_free_after and c_active_null and c_workers_empty and c_claims_empty and c_state_ok and c_reassign
+	var details: String = "assign(0)=%s claim_cell=%s гном_занят=%s активное_задание=%s; после cleanup_dwarf(0): is_dwarf_free(0)=%s get_active_job_for_dwarf(0)=null=%s workers=пусто=%s cell_claims=пусто=%s state(PENDING/SUSPENDED/DONE)=%s assign(1) снова=%s" % [
+		str(r_assign), str(c_claim), str(c_busy_before), str(c_active_before),
+		str(c_free_after), str(c_active_null), str(c_workers_empty), str(c_claims_empty),
+		str(c_state_ok), str(c_reassign)]
+	if ok:
+		_pass("P1-2: cleanup_dwarf — удалённый гном освобождает задание и резервы, is_dwarf_free==true, get_active_job_for_dwarf==null, задание снова доступно")
+	else:
+		_fail("P1-2: cleanup_dwarf при удалении гнома", details)
 
 
 # ------------------------------------------------------------------

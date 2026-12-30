@@ -17,12 +17,13 @@ extends VoxelGeneratorScript
 ## Структура мира (полуоткрытые прямоугольники [min, max) в клетках XY):
 ##   - рамка INDESTRUCTIBLE по периметру XY толщиной BORDER_THICKNESS (2):
 ##     x ∈ [0,2) ∪ [126,128), y ∈ [0,2) ∪ [94,96), все z;
-##   - слои по Y: SOFT при y >= 78; DENSE при 62 <= y < 78; STONE при y < 62;
+##   - слои по Y (v0.10.0): SOFT при y >= 82; NORMAL при 74 <= y < 82;
+##     DENSE при 62 <= y < 74; STONE при y < 62;
 ##   - стартовая пещера (2 гнома): x 14..36, y 48..62 (23×15 клеток), AIR;
 ##   - комната под первую постройку: x 52..72, y 48..62 (21×15 клеток), AIR;
 ##   - заранее подготовленные пустоты: CAVE_2 (x 84..97, y 30..39),
 ##     CAVE_3 (x 24..39, y 66..75), AIR;
-##   - каменный участок в слое DENSE: x 86..115, y 64..75 → STONE;
+##   - каменный участок в слоях DENSE/NORMAL: x 86..115, y 64..75 → STONE;
 ##   - рудные жилы (3 эллипсоида в камне, y < 62): ORE.
 ##
 ## Примечание: _generate_block вызывается движком в рабочем потоке; функция
@@ -32,6 +33,7 @@ extends VoxelGeneratorScript
 # --- ID вокселей (индексы моделей в VoxelBlockyLibrary, канал TYPE) ---
 const VOXEL_AIR: int = MaterialDefs.AIR
 const VOXEL_SOFT: int = MaterialDefs.SOFT
+const VOXEL_NORMAL: int = MaterialDefs.NORMAL
 const VOXEL_DENSE: int = MaterialDefs.DENSE
 const VOXEL_STONE: int = MaterialDefs.STONE
 const VOXEL_INDESTRUCTIBLE: int = MaterialDefs.INDESTRUCTIBLE
@@ -42,10 +44,12 @@ const WORLD_SIZE := Vector3i(128, 96, 3)
 ## Толщина внешней неразрушаемой рамки по периметру XY (воксели).
 const BORDER_THICKNESS := 2
 
-# --- Слои по Y (верхние границы полуоткрытых диапазонов) ---
-## y >= SOFT_MIN_Y (78..93, выше — рамка) — мягкий грунт SOFT.
-const SOFT_MIN_Y := 78
-## DENSE_MIN_Y (62) <= y < SOFT_MIN_Y (78) — плотный грунт DENSE.
+# --- Слои по Y (нижние границы полуоткрытых диапазонов, v0.10.0) ---
+## y >= SOFT_MIN_Y (82..93, выше — рамка) — мягкий грунт SOFT.
+const SOFT_MIN_Y := 82
+## NORMAL_MIN_Y (74) <= y < SOFT_MIN_Y (82) — обычная земля NORMAL.
+const NORMAL_MIN_Y := 74
+## DENSE_MIN_Y (62) <= y < NORMAL_MIN_Y (74) — плотный грунт DENSE.
 const DENSE_MIN_Y := 62
 
 # --- Пустоты (сквозные по Z: 0..2). Rect2i: position = (x_min, y_min), size = (w, h) ---
@@ -105,7 +109,12 @@ func _material_at(world: Vector3i) -> int:
 	# Верхний слой — мягкий грунт.
 	if world.y >= SOFT_MIN_Y:
 		return VOXEL_SOFT
-	# Средний слой — плотный грунт (с каменным участком).
+	# Слой обычной земли (с каменным участком).
+	if world.y >= NORMAL_MIN_Y:
+		if _in_rect_xy(world, STONE_REGION_RECT):
+			return VOXEL_STONE
+		return VOXEL_NORMAL
+	# Слой плотной земли (с каменным участком).
 	if world.y >= DENSE_MIN_Y:
 		if _in_rect_xy(world, STONE_REGION_RECT):
 			return VOXEL_STONE

@@ -20,10 +20,11 @@ extends Node3D
 ##     (структура мира — в шапке scripts/world/voxel_terrain_generator.gd);
 ##   - чанки/блоки 16³ — дефолт Voxel Tools (data block = mesh block = 16):
 ##     8×6×1 = 48 data-блоков (Z=3 < 16 — верхние 13 рядов блока пустые);
-##   - материалы (6 моделей blocky): 0 пустота, 1 мягкий грунт, 2 плотный грунт,
-##     3 камень, 4 неразрушаемая порода, 5 руда — VoxelBlockyModelCube с разными
-##     цветами (цвета уходят в вершинные цвета меша). Игровые свойства
-##     (прочность и т.п.) — в MaterialDefs (scripts/world/material_defs.gd);
+##   - материалы (7 моделей blocky): 0 пустота, 1 мягкий грунт, 2 плотный грунт,
+##     3 камень, 4 неразрушаемая порода, 5 руда, 6 обычная земля (v0.10.0) —
+##     VoxelBlockyModelCube с разными цветами (цвета уходят в вершинные цвета
+##     меша). Игровые свойства (прочность и т.п.) — в MaterialDefs
+##     (scripts/world/material_defs.gd);
 ##   - меши: VoxelMesherBlocky (основной) + физика из воксельных данных штатно
 ##     (generate_collisions = true, ConcavePolygonShape3D из меша);
 ##   - альтернатива: VoxelMesherTransvoxel (smooth) — переключатель mesher_mode
@@ -107,7 +108,7 @@ func _configure_terrain() -> void:
 			float(WORLD_SIZE_VOXELS.y),
 			float(WORLD_SIZE_VOXELS.z))))
 	# Формат данных: дефолт VoxelFormat.new() (type 16 бит, sdf 16 бит) — хватает
-	# для ID материалов (0..5) и квантованного SDF. ВАЖНО: поля type_depth/sdf_depth
+	# для ID материалов (0..6) и квантованного SDF. ВАЖНО: поля type_depth/sdf_depth
 	# — это Depth-enum (0..3), а не число бит; установка type_depth = 8 роняет
 	# аддон (проверено зондом) — дефолты не трогаем.
 	_terrain.format = VoxelFormat.new()
@@ -144,7 +145,7 @@ func _configure_terrain() -> void:
 
 
 ## Библиотека blocky-моделей: индекс модели == ID вокселя (канал TYPE).
-## Порядок жёстко фиксирован и совпадает с MaterialDefs (0..5).
+## Порядок жёстко фиксирован и совпадает с MaterialDefs (0..6).
 func _build_blocky_library() -> VoxelBlockyLibrary:
 	var library := VoxelBlockyLibrary.new()
 	library.add_model(VoxelBlockyModelEmpty.new())  # 0 — пустота (AIR)
@@ -153,6 +154,7 @@ func _build_blocky_library() -> VoxelBlockyLibrary:
 	library.add_model(_make_colored_cube(Color(0.56, 0.57, 0.60)))  # 3 — камень (серый)
 	library.add_model(_make_colored_cube(Color(0.10, 0.10, 0.12)))  # 4 — неразрушаемая порода (чёрно-серая)
 	library.add_model(_make_colored_cube(Color(0.95, 0.76, 0.16)))  # 5 — руда (золотисто-жёлтая)
+	library.add_model(_make_colored_cube(Color(0.50, 0.34, 0.20)))  # 6 — обычная земля (средне-коричневый, v0.10.0)
 	library.bake()
 	return library
 
