@@ -89,6 +89,8 @@ func _init() -> void:
 
 
 func _run() -> void:
+	# Стабильный размер окна для детерминированной проекции экран→клетка.
+	get_root().set_size(Vector2(1280, 720))
 	# Каждая проверка — корутина (содержит await process_frame). Вызываем с await,
 	# чтобы каждая завершилась полностью перед началом следующей.
 	await _check_scenes()            # a, i — сцена, каркас, старые сцены
@@ -103,7 +105,7 @@ func _run() -> void:
 	await _check_z_passage()         # c — проход между рядами Z + физика (§10.6)
 	await _check_cutaway_z()         # d — cutaway по Z + raycast_surface из наклонённой камеры
 	await _check_camera()            # e — камера (наклон, зум, панорама, ортопроекция)
-	await _check_mannequins()        # f — болванчики DummyMannequin
+	await _check_dwarves()           # f — гномы WorldDwarf0/WorldDwarf1 (вместо DummyMannequin)
 	await _check_hud()               # g — панель подсказки VoxelHUD
 	await _check_material_validation()
 	await _check_edge_cases()
@@ -150,14 +152,24 @@ func _check_scenes() -> void:
 		_fail("Каркас: voxel_world.tscn инстанцируется", "корень сцены не является VoxelWorld")
 		return
 
-	var dig_tool: Node = _world.get_node_or_null("VoxelDigTool")
+	var zone_tool: Node = _world.get_node_or_null("DigZoneTool")
 	var hud: Node = _world.get_node_or_null("VoxelHUD")
-	var nodes_ok: bool = dig_tool != null and hud != null
-	if nodes_ok:
-		_pass("Каркас: voxel_world.tscn содержит узлы VoxelDigTool и VoxelHUD")
+	var dwarf0: Node = _world.get_node_or_null("WorldDwarf0")
+	var dwarf1: Node = _world.get_node_or_null("WorldDwarf1")
+	var voxel_dig_tool: Node = _world.get_node_or_null("VoxelDigTool")
+	var dummy: Node = _world.get_node_or_null("DummyMannequin1")
+	var nodes_ok: bool = zone_tool != null and hud != null and dwarf0 != null and dwarf1 != null \
+		and voxel_dig_tool == null and dummy == null
+	var zone_depth_ok: bool = zone_tool != null and (zone_tool as DigZoneTool).get_depth() == 1
+	if nodes_ok and zone_depth_ok:
+		_pass("Каркас: voxel_world.tscn содержит DigZoneTool (depth=1), VoxelHUD, WorldDwarf0/1; нет VoxelDigTool и DummyMannequin")
 	else:
-		_fail("Каркас: voxel_world.tscn содержит узлы VoxelDigTool и VoxelHUD",
-			"VoxelDigTool = %s, VoxelHUD = %s" % [str(dig_tool != null), str(hud != null)])
+		_fail("Каркас: voxel_world.tscn содержит DigZoneTool, VoxelHUD, WorldDwarf0/1; нет VoxelDigTool и DummyMannequin",
+			"DigZoneTool=%s(depth=%s) VoxelHUD=%s WorldDwarf0=%s WorldDwarf1=%s VoxelDigTool=%s DummyMannequin1=%s" % [
+				str(zone_tool != null),
+				str((zone_tool as DigZoneTool).get_depth() if zone_tool != null else -1),
+				str(hud != null), str(dwarf0 != null), str(dwarf1 != null),
+				str(voxel_dig_tool != null), str(dummy != null)])
 
 	# Старые сцены всё ещё инстанцируются (регресс'avant переделки).
 	for path in [PATH_STARTER_TSCN, PATH_TERRAIN_DEMO_TSCN]:
@@ -703,69 +715,73 @@ func _check_camera() -> void:
 
 
 # ------------------------------------------------------------------
-# f. Болванчики DummyMannequin
+# f. Гномы WorldDwarf0 / WorldDwarf1 (вместо болванчиков DummyMannequin)
 # ------------------------------------------------------------------
 
-func _check_mannequins() -> void:
+func _check_dwarves() -> void:
 	if _world == null:
-		_fail("Болванчики: все проверки", "мир не создан")
+		_fail("Гномы: все проверки", "мир не создан")
 		return
 	if _adapter == null:
-		_fail("Болванчики: все проверки", "адаптер не создан")
+		_fail("Гномы: все проверки", "адаптер не создан")
 		return
 
-	var m1: DummyMannequin = _world.get_node_or_null("DummyMannequin1") as DummyMannequin
-	var m2: DummyMannequin = _world.get_node_or_null("DummyMannequin2") as DummyMannequin
-
+	var d0: WorldDwarf = _world.get_node_or_null("WorldDwarf0") as WorldDwarf
+	var d1: WorldDwarf = _world.get_node_or_null("WorldDwarf1") as WorldDwarf
 	var count: int = 0
 	for child in _world.get_children():
-		if child is DummyMannequin:
+		if child is WorldDwarf:
 			count += 1
-	var c0: bool = count == 2 and m1 != null and m2 != null
-	var details: String = "DummyMannequin узлов в мире: %d (ожидается 2); DummyMannequin1 = %s, DummyMannequin2 = %s; " % [count, str(m1 != null), str(m2 != null)]
+	var dummy_still: Node = _world.get_node_or_null("DummyMannequin1")
+	var c0: bool = count == 2 and d0 != null and d1 != null and dummy_still == null
+	var details: String = "WorldDwarf узлов в мире: %d (ожидается 2); WorldDwarf0 = %s, WorldDwarf1 = %s; DummyMannequin1 остался = %s" % [count, str(d0 != null), str(d1 != null), str(dummy_still != null)]
 	var ok: bool = c0
 
-	# Класс и габариты: локальный AABB визуала [P:(−0.25, 0, −0.25), S:(0.5, 1.0, 0.5)], высота ровно 1.0 м.
-	var aabb1: AABB = m1.get_local_aabb() if m1 != null else AABB()
-	var aabb2: AABB = m2.get_local_aabb() if m2 != null else AABB()
-	var exp_pos: Vector3 = Vector3(-0.25, 0.0, -0.25)
-	var exp_size: Vector3 = Vector3(0.5, 1.0, 0.5)
-	var c1: bool = m1 != null and aabb1.position.is_equal_approx(exp_pos) and aabb1.size.is_equal_approx(exp_size)
-	var c2: bool = m2 != null and aabb2.position.is_equal_approx(exp_pos) and aabb2.size.is_equal_approx(exp_size)
-	var c1b: bool = m1 != null and absf(aabb1.size.y - 1.0) < 0.001
-	var c2b: bool = m2 != null and absf(aabb2.size.y - 1.0) < 0.001
-	details += "AABB1 pos=%s size=%s (ожидается pos=%s size=%s); AABB2 pos=%s size=%s; высота 1.0 м: m1=%s m2=%s; " % [
-		str(aabb1.position), str(aabb1.size), str(exp_pos), str(exp_size),
-		str(aabb2.position), str(aabb2.size), str(c1b), str(c2b)]
-	ok = ok and c1 and c2 and c1b and c2b
+	# Идентификаторы и имена.
+	var c1: bool = d0 != null and d0.dwarf_id == 0 and d0.dwarf_name == "Гном 0"
+	var c2: bool = d1 != null and d1.dwarf_id == 1 and d1.dwarf_name == "Гном 1"
+	details += " dwarf0 id=%s имя=%s; dwarf1 id=%s имя=%s;" % [
+		str(d0.dwarf_id if d0 != null else -1), str(d0.dwarf_name if d0 != null else ""),
+		str(d1.dwarf_id if d1 != null else -1), str(d1.dwarf_name if d1 != null else "")]
+	ok = ok and c1 and c2
 
-	# Мировые позиции: (9.0, 24.0, 0.75) оранжевый и (15.0, 24.0, 0.75) голубой.
-	var p1: Vector3 = m1.global_position if m1 != null else Vector3.ZERO
-	var p2: Vector3 = m2.global_position if m2 != null else Vector3.ZERO
-	var exp_p1: Vector3 = Vector3(9.0, 24.0, 0.75)
-	var exp_p2: Vector3 = Vector3(15.0, 24.0, 0.75)
-	var c3: bool = m1 != null and p1.is_equal_approx(exp_p1)
-	var c4: bool = m2 != null and p2.is_equal_approx(exp_p2)
-	var c5: bool = m1 != null and m1.body_color.is_equal_approx(Color(1.0, 0.42, 0.08))
-	var c6: bool = m2 != null and m2.body_color.is_equal_approx(Color(0.05, 0.85, 0.95))
-	details += "pos1=%s (ожидается %s); pos2=%s (ожидается %s); цвет1=%s (оранжевый); цвет2=%s (голубой); " % [
-		str(p1), str(exp_p1), str(p2), str(exp_p2), str(m1.body_color if m1 != null else Color(0,0,0)), str(m2.body_color if m2 != null else Color(0,0,0))]
-	ok = ok and c3 and c4 and c5 and c6
+	# Габариты ~1.0 м (капсула Body + сфера Head, суммарная высота ≈ HEIGHT_M = 1.0 м).
+	var h0: float = _dwarf_visual_height_destruct(d0) if d0 != null else -1.0
+	var h1: float = _dwarf_visual_height_destruct(d1) if d1 != null else -1.0
+	var c3: bool = d0 != null and h0 > 0.0 and absf(h0 - 1.0) < 0.08
+	var c4: bool = d1 != null and h1 > 0.0 and absf(h1 - 1.0) < 0.08
+	var c_vis: bool = d0 != null and d1 != null \
+		and d0.get_node_or_null("Body") != null and d0.get_node_or_null("Head") != null \
+		and d1.get_node_or_null("Body") != null and d1.get_node_or_null("Head") != null
+	details += " визуал h0=%.2f h1=%.2f (ожидается ≈1.0 м); Body/Head: %s" % [
+		h0, h1, str(c_vis)]
+	ok = ok and c3 and c4 and c_vis
 
-	# Клетки под болванчиками — воздух пещеры: x=9.0 м -> воксель 18, y=24.0 м -> воксель 48, z=0.75 м -> воксель 1; x=15.0 м -> 30.
-	var cell1: Vector3i = Vector3i(18, 48, 1)
-	var cell2: Vector3i = Vector3i(30, 48, 1)
-	var m1_air: int = _adapter.get_material(cell1)
-	var m2_air: int = _adapter.get_material(cell2)
-	var c7: bool = m1_air == VOXEL_AIR
-	var c8: bool = m2_air == VOXEL_AIR
-	details += "get_material(18,48,1) = %d (AIR = %d); get_material(30,48,1) = %d (AIR = %d); " % [m1_air, VOXEL_AIR, m2_air, VOXEL_AIR]
-	ok = ok and c7 and c8
+	# Цвета: оранжевый / голубой.
+	var c6: bool = d0 != null and d0.body_color.is_equal_approx(Color(1.0, 0.42, 0.08))
+	var c7: bool = d1 != null and d1.body_color.is_equal_approx(Color(0.05, 0.85, 0.95))
+	details += " цвет0=(1,0.42,0.08)=%s цвет1=(0.05,0.85,0.95)=%s" % [str(c6), str(c7)]
+	ok = ok and c6 and c7
+
+	# Клетки под ногами — воздух пещеры: (9.25,24,0.75)->(18,48,1), (15.25,24,0.75)->(30,48,1).
+	var cell0: Vector3i = d0.get_feet_cell() if d0 != null else Vector3i.ZERO
+	var cell1i: Vector3i = d1.get_feet_cell() if d1 != null else Vector3i.ZERO
+	var exp_cell0: Vector3i = Vector3i(18, 48, 1)
+	var exp_cell1: Vector3i = Vector3i(30, 48, 1)
+	var c8: bool = d0 != null and cell0 == exp_cell0
+	var c9: bool = d1 != null and cell1i == exp_cell1
+	var m0_air: int = _adapter.get_material(cell0) if d0 != null else -1
+	var m1_air: int = _adapter.get_material(cell1i) if d1 != null else -1
+	var c10: bool = m0_air == VOXEL_AIR
+	var c11: bool = m1_air == VOXEL_AIR
+	details += " feet0=%s (ожидается 18,48,1); feet1=%s (ожидается 30,48,1); материал под ногами AIR: %s/%s" % [
+		str(cell0), str(cell1i), str(c10), str(c11)]
+	ok = ok and c8 and c9 and c10 and c11
 
 	if ok:
-		_pass("Болванчики: 2 узла DummyMannequin в voxel_world.tscn, AABB = [(−0.25, 0, −0.25), (0.5, 1.0, 0.5)], позиции (9,24,0.75) и (15,24,0.75), клетки под ними AIR пещеры")
+		_pass("Гномы: 2 узла WorldDwarf0/WorldDwarf1 (id 0/1, Гном 0/1, цвета), габариты ~1.0 м, клетки ног на полу пещеры (18,48,1) и (30,48,1)")
 	else:
-		_fail("Болванчики: DummyMannequin узлы, габариты, позиции и клетки под ними", details)
+		_fail("Гномы: WorldDwarf узлы, id, имена, цвета, габариты, клетки ног", details)
 
 
 # ------------------------------------------------------------------
@@ -785,13 +801,15 @@ func _check_hud() -> void:
 	var text: String = hud.get_hint_text()
 	var has_zoom: bool = text.find("колесо") != -1 or text.find("зум") != -1
 	var has_tilt: bool = text.find("[ / ]") != -1 or text.find("наклон") != -1
-	var has_mannequin: bool = text.find("болванчик") != -1
-	var ok: bool = panel_ok and has_zoom and has_tilt and has_mannequin
-	var details: String = "panel.mouse_filter = %s (IGNORE = %d, OK = %s); hint содержит зум = %s, наклон = %s, болванчики = %s; hint = \"%s\"" % [
+	var has_area: bool = text.find("область") != -1 or text.find("drag") != -1
+	var has_depth: bool = text.find("1/2/3") != -1 or text.find("глубина") != -1
+	var no_mannequin: bool = text.find("болванчик") == -1
+	var ok: bool = panel_ok and has_zoom and has_tilt and has_area and has_depth and no_mannequin
+	var details: String = "panel.mouse_filter = %s (IGNORE = %d, OK = %s); hint содержит зум = %s, наклон = %s, область/драг = %s, глубина 1/2/3 = %s, без болванчиков = %s; hint = \"%s\"" % [
 		str(panel.mouse_filter if panel != null else -1), Control.MOUSE_FILTER_IGNORE, str(panel_ok),
-		str(has_zoom), str(has_tilt), str(has_mannequin), text]
+		str(has_zoom), str(has_tilt), str(has_area), str(has_depth), str(no_mannequin), text]
 	if ok:
-		_pass("HUD: панель mouse_filter = IGNORE, текст подсказки обновлён (наклон/зум/болванчики)")
+		_pass("HUD: панель mouse_filter = IGNORE, текст подсказки обновлён (раскопки областью, глубина 1/2/3, наклон/зум)")
 	else:
 		_fail("HUD: панель и текст подсказки", details)
 
@@ -850,88 +868,90 @@ func _check_edge_cases() -> void:
 
 
 # ------------------------------------------------------------------
-# h. VoxelDigTool (базовая конфигурация узла в сцене)
+# h. DigZoneTool (конфигурация узла в сцене вместо VoxelDigTool)
 # ------------------------------------------------------------------
 
 func _check_dig_tool() -> void:
 	if _world == null:
-		_fail("VoxelDigTool: все проверки", "VoxelWorld не создан")
+		_fail("DigZoneTool: все проверки", "VoxelWorld не создан")
 		return
-	var tool: VoxelDigTool = _world.get_node_or_null("VoxelDigTool") as VoxelDigTool
+	var tool: DigZoneTool = _world.get_node_or_null("DigZoneTool") as DigZoneTool
 	if tool == null:
-		_fail("VoxelDigTool: узел VoxelDigTool найден в voxel_world", "узел VoxelDigTool не найден")
+		_fail("DigZoneTool: узел DigZoneTool найден в voxel_world", "узел DigZoneTool не найден (заменён на DigZoneTool в v0.9.0)")
 		return
-	var g1: bool = tool.dig_radius == 2.0
-	var g2: bool = tool.dig_shape == VoxelDigTool.DigShape.SPHERE
-	var preview: MeshInstance3D = tool.get_node_or_null("DigPreview") as MeshInstance3D
-	var g3: bool = preview != null
-	var ok: bool = g1 and g2 and g3
-	var details: String = "dig_radius = %s (ожидается 2.0), dig_shape = %s (SPHERE), DigPreview = %s" % [
-		str(tool.dig_radius), str(tool.dig_shape), str(preview != null)]
+	var preview: MeshInstance3D = tool.get_node_or_null("ZonePreview") as MeshInstance3D
+	var grid: MeshInstance3D = tool.get_node_or_null("ZonePreviewGrid") as MeshInstance3D
+	var g1: bool = tool.get_depth() == 1
+	var g2: bool = preview != null and grid != null
+	# Глубина переключается 1/2/3 с клампом.
+	tool.set_depth(2)
+	var g3: bool = tool.get_depth() == 2
+	tool.set_depth(3)
+	var g4: bool = tool.get_depth() == 3
+	tool.set_depth(0)  # клэмпуется к 1
+	var g5: bool = tool.get_depth() == 1
+	tool.set_depth(5)  # клэмпуется к 3
+	var g6: bool = tool.get_depth() == 3
+	tool.set_depth(1)
+	var ok: bool = g1 and g2 and g3 and g4 and g5 and g6
+	var details: String = "depth по умолчанию=%s (ожидается 1); ZonePreview=%s ZonePreviewGrid=%s; set_depth 2/3/0/5 -> %s/%s/%s/%s" % [
+		str(tool.get_depth()), str(preview != null), str(grid != null),
+		str(g3), str(g4), str(g5), str(g6)]
 	if ok:
-		_pass("VoxelDigTool: dig_shape/dig_radius заданы, узел DigPreview существует")
+		_pass("DigZoneTool: узел с превью (ZonePreview, ZonePreviewGrid), глубина по умолчанию 1, set_depth/get_depth 1/2/3 с клампом")
 	else:
-		_fail("VoxelDigTool: dig_shape/dig_radius заданы; узел DigPreview существует", details)
+		_fail("DigZoneTool: конфигурация узла и переключение глубины 1/2/3", details)
 
 
 # ------------------------------------------------------------------
-# h. VoxelDigTool: клик по центру экрана под наклоном камеры вырезает грунт
-#    (прямая цепочка raycast_from_mouse → dig_sphere, как при ЛКМ;
-#    защита "_is_over_hud" не проверяется здесь: в headless окно 64×64, а
-#    глобальный прямоугольник панели HintPanel (min-size ≈ 606×86) перекрывает
-#    центр экрана — чистый артефакт малого окна, не дефекта защиты.)
+# h. DigZoneTool: клик (выделение области) под наклоном камеры копает грунт
+#    (аналог цепочки ЛКМ → DigJobSystem.create_dig_job, теперь через DigZoneTool;
+#    проверка "_is_over_hud" не входит: в headless размер окна вызывает артефакты
+#    прямоугольника HintPanel, защита самой панели проверяется в test_v090_tool_and_scene.)
 # ------------------------------------------------------------------
 
 func _check_dig_tool_click_tilt() -> void:
-	if _world == null:
-		_fail("VoxelDigTool клик: все проверки", "VoxelWorld не создан")
+	if _world == null or _adapter == null:
+		_fail("DigZoneTool клик: все проверки", "VoxelWorld или адаптер не созданы")
 		return
-	var tool: VoxelDigTool = _world.get_node_or_null("VoxelDigTool") as VoxelDigTool
+	var tool: DigZoneTool = _world.get_node_or_null("DigZoneTool") as DigZoneTool
 	if tool == null:
-		_fail("VoxelDigTool клик: узел VoxelDigTool не найден", "")
+		_fail("DigZoneTool клик: узел DigZoneTool не найден", "")
 		return
-	var cam: VoxelGameCamera = _world.get_game_camera()
-	if cam == null:
-		_fail("VoxelDigTool клик: камера не найдена", "")
+	var job_system: DigJobSystem = _world.get_node_or_null("DigJobSystem") as DigJobSystem
+	if job_system == null:
+		_fail("DigZoneTool клик: DigJobSystem не найден", "")
 		return
+	
+	var jobs_before: int = job_system.jobs.size()
 
-	# Цель в каменной области (вне пещер): (50, 30) м -> STONE во всех рядах z.
-	var saved_target: Vector2 = cam.get_target()
-	cam.set_target(Vector2(50.0, 30.0))
-	await process_frame
+	# Экранная точка для копаемой клетки под полом пещеры (24, 46, 0) — камень.
+	var pos: Vector2 = _screen_pos_for_cell_destruct(Vector2i(24, 46))
+	var cell_at_pos: Vector2i = tool.cell_at_screen(pos)
+	var c_proj: bool = cell_at_pos != DigZoneTool.INVALID_CELL_XY
+	tool.begin_selection(pos)
+	var c_begin: bool = tool.is_selecting()
+	tool.update_selection(pos)
+	var job: DigJob = tool.finish_selection()
+	var c_job: bool = job != null and job.get_total_count() > 0 and job.depth == 1 \
+		and all_cells_diggable_destruct(job.cells) and job_system.jobs.has(job)
+	var c_not_selecting: bool = tool.is_selecting() == false
 
-	# Луч из центра экрана под наклонной ортокамерой (аналог клика ЛКМ по центру).
-	var center: Vector2 = get_root().size * 0.5
-	var hit: Dictionary = tool._raycast_from_mouse(center)
-	var hit_ok: bool = not hit.is_empty() and bool(hit.get("hit", false))
-	var removed: int = 0
-	var hit_cell: Vector3i = Vector3i.ZERO
-	if hit_ok:
-		hit_cell = hit.get("cell") as Vector3i
-		removed = tool._dig_hit(hit)
-	var rebuilt: bool = _adapter != null and await _adapter.wait_for_rebuild()
+	var ok: bool = c_proj and c_begin and c_job and c_not_selecting
+	var details: String = "cell_at_screen(центр-около)=( %s ) валидная=%s; begin_selection=%s is_selecting=%s; job=%s(total=%d depth=%d все копаемые=%s в реестре=%s); jobs %d → %d; не выделяется после finish=%s" % [
+		str(cell_at_pos), str(c_proj), str(c_begin), str(tool.is_selecting()),
+		str(job != null), job.get_total_count() if job != null else -1, job.depth if job != null else -1,
+		str(all_cells_diggable_destruct(job.cells) if job != null else false),
+		str(job_system.jobs.has(job) if job != null else false),
+		jobs_before, job_system.jobs.size(), str(c_not_selecting)]
 
-	# Проверяем, что ячейка попадания (и клетка ниже по Z внутри сферы копки) стали AIR.
-	var air_ok: bool = false
-	var details: String = "target=(50,30), hover hit=%s cell=%s, removed=%d, rebuilt=%s; " % [
-		str(hit_ok), str(hit_cell), removed, str(rebuilt)]
-	if hit_cell != Vector3i.ZERO:
-		air_ok = _adapter.get_material(hit_cell) == VOXEL_AIR
-		var below_ok: bool = _adapter.get_material(hit_cell + Vector3i(0, 0, 1)) == VOXEL_AIR
-		air_ok = air_ok and below_ok
-		details += "get_material(hit_cell) = %d (AIR = %d); hit_cell+(0,0,1) = %d (AIR = %d); " % [
-			_adapter.get_material(hit_cell), VOXEL_AIR,
-			_adapter.get_material(hit_cell + Vector3i(0, 0, 1)), VOXEL_AIR]
-	else:
-		details += "нет попадания лучом в грунт; "
-
-	cam.set_target(saved_target)
-
-	var ok: bool = hit_ok and removed > 0 and rebuilt and air_ok
+	# Наведём порядок реестра.
+	if job != null and not job.is_finished():
+		job_system.cancel_job(job)
 	if ok:
-		_pass("VoxelDigTool: клик по центру экрана под наклоном камеры вырезает грунт (removed = %d)" % [removed])
+		_pass("DigZoneTool: выделение области под наклонной камерой создаёт DigJob с копаемыми клетками в реестре DigJobSystem")
 	else:
-		_fail("VoxelDigTool: клик под наклоном камеры вырезает грунт через raycast_surface + dig_sphere", details)
+		_fail("DigZoneTool: выделение области создаёт задание в DigJobSystem", details)
 
 
 # ------------------------------------------------------------------
@@ -962,5 +982,58 @@ func _capture_screenshot(tag: String) -> void:
 	if img == null or img.get_width() == 0:
 		print("NOTE: текстура окна пуста, скриншот %s не сохранён" % [file_name])
 		return
-	img.save_png(file_path)
-	print("SCREENSHOT: %s" % [file_path])
+		img.save_png(file_path)
+		print("SCREENSHOT: %s" % [file_path])
+
+
+# ------------------------------------------------------------------
+# Вспомогательные для проверки DigZoneTool
+# ------------------------------------------------------------------
+
+func _screen_pos_for_cell_destruct(target_cell: Vector2i, max_radius: float = 500.0, step: float = 8.0) -> Vector2:
+	var size: Vector2i = get_root().size
+	var center: Vector2 = size * 0.5
+	var tool: DigZoneTool = _world.get_node_or_null("DigZoneTool") as DigZoneTool
+	if tool == null:
+		return center
+	if tool.cell_at_screen(center) == target_cell:
+		return center
+	var radius: float = step
+	while radius <= max_radius:
+		var steps: int = ceilf(2.0 * PI * radius / step)
+		for i in range(steps):
+			var angle: float = 2.0 * PI * float(i) / float(steps)
+			var pos: Vector2 = center + Vector2(cos(angle), sin(angle)) * radius
+			if pos.x < 0 or pos.x >= size.x or pos.y < 0 or pos.y >= size.y:
+				continue
+			if tool.cell_at_screen(pos) == target_cell:
+				return pos
+		radius += step
+	return center
+
+
+func all_cells_diggable_destruct(cells: Array[Vector3i]) -> bool:
+	var tool: DigZoneTool = _world.get_node_or_null("DigZoneTool") as DigZoneTool
+	var adapter: VoxelWorldAdapter = _adapter
+	if adapter == null:
+		return false
+	for c: Vector3i in cells:
+		if not MaterialDefs.is_diggable(adapter.get_material(c)):
+			return false
+	return true
+
+
+func _dwarf_visual_height_destruct(d: WorldDwarf) -> float:
+	var body: MeshInstance3D = d.get_node_or_null("Body") as MeshInstance3D
+	var head: MeshInstance3D = d.get_node_or_null("Head") as MeshInstance3D
+	if body == null or head == null:
+		return -1.0
+	var ba: AABB = body.get_aabb()
+	var ha: AABB = head.get_aabb()
+	var b_min: Vector3 = body.position + ba.position
+	var b_max: Vector3 = body.position + ba.position + ba.size
+	var h_min: Vector3 = head.position + ha.position
+	var h_max: Vector3 = head.position + ha.position + ha.size
+	var minv: Vector3 = b_min.min(h_min)
+	var maxv: Vector3 = b_max.max(h_max)
+	return maxv.y - minv.y

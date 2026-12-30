@@ -1,11 +1,12 @@
-[gd_scene load_steps=7 format=3]
+[gd_scene load_steps=8 format=3]
 
 [ext_resource type="Script" path="res://scripts/world/voxel_world.gd" id="1_world"]
 [ext_resource type="Script" path="res://scripts/camera/voxel_game_camera.gd" id="2_camera"]
 [ext_resource type="Script" path="res://scripts/world/cutaway_controller.gd" id="3_cutaway"]
-[ext_resource type="Script" path="res://scripts/tools/voxel_dig_tool.gd" id="4_dig_tool"]
 [ext_resource type="Script" path="res://scripts/ui/voxel_hud.gd" id="5_voxel_hud"]
-[ext_resource type="Script" path="res://scripts/world/dummy_mannequin.gd" id="6_dummy"]
+[ext_resource type="Script" path="res://scripts/jobs/dig_job_system.gd" id="6_job_system"]
+[ext_resource type="Script" path="res://scripts/tools/dig_zone_tool.gd" id="7_zone_tool"]
+[ext_resource type="Script" path="res://scripts/characters/world_dwarf.gd" id="8_world_dwarf"]
 
 [node name="VoxelWorld" type="Node3D"]
 script = ExtResource("1_world")
@@ -36,20 +37,26 @@ omni_range = 10.0
 script = ExtResource("3_cutaway")
 z_cut = 0.5
 
-[node name="VoxelDigTool" type="Node" parent="."]
-script = ExtResource("4_dig_tool")
-dig_radius = 2.0
-dig_shape = 0
+[node name="DigJobSystem" type="Node" parent="."]
+script = ExtResource("6_job_system")
+
+[node name="DigZoneTool" type="Node" parent="."]
+script = ExtResource("7_zone_tool")
+depth = 1
 
 [node name="VoxelHUD" type="CanvasLayer" parent="."]
 script = ExtResource("5_voxel_hud")
 
-[node name="DummyMannequin1" type="Node3D" parent="."]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 9, 24, 0.75)
-script = ExtResource("6_dummy")
+[node name="WorldDwarf0" type="CharacterBody3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 9.25, 24, 0.75)
+script = ExtResource("8_world_dwarf")
+dwarf_id = 0
+dwarf_name = "Гном 0"
 body_color = Color(1, 0.42, 0.08, 1)
 
-[node name="DummyMannequin2" type="Node3D" parent="."]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 15, 24, 0.75)
-script = ExtResource("6_dummy")
+[node name="WorldDwarf1" type="CharacterBody3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 15.25, 24, 0.75)
+script = ExtResource("8_world_dwarf")
+dwarf_id = 1
+dwarf_name = "Гном 1"
 body_color = Color(0.05, 0.85, 0.95, 1)
