@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Отменить: крестик (отмена задания / выделения) -->
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="#3a2b2b" stroke="#7a4b4b" stroke-width="2"/>
+  <path d="M18 18 L46 46 M46 18 L18 46" stroke="#ff5a4d" stroke-width="9" stroke-linecap="round"/>
+</svg>

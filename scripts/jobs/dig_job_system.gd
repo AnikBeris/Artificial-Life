@@ -1,23 +1,35 @@
 class_name DigJobSystem
 extends Node
-## Диспетчер заданий на раскопку (v0.10.0 «Система копания гномами»; level-spec
-## §2, §3, §7; ТЗ-world-v2 §5.1, §5.2, §9).
+## Диспетчер заданий на раскопку (v0.11.0 «Кисти, пещеры, лазание»;
+## level-spec §2, §3, §7; ТЗ-world-v2 §5.1, §5.2, §9).
 ##
 ## Назначение:
 ##   - create_dig_job(min_xy, max_xy, depth, mode, height_cells, z_start) —
 ##     превращает выделение игрока (прямоугольник X/Y + глубина по Z 1..3 ряда
-##     от ПЕРЕДНЕГО + режим раскопки TUNNEL/SMALL_CAVE/BIG_CAVE) в список
-##     целевых вокселей: ширина по X — из прямоугольника, высота — от НИЖНЕЙ
-##     кромки прямоугольника (min Y): height_cells (по умолчанию высота режима:
-##     2/4/7 вокселя), всё клампится по миру; z = z_start..z_start+depth-1
-##     (z_start по умолчанию 0 — от переднего ряда; клампится так, чтобы блок
-##     depth рядов влез в 0..size.z-1, т.е. z_start ∈ [0, size.z - min(depth,
-##     size.z)]); в cells попадают только копаемые материалы
-##     (MaterialDefs.is_diggable; AIR и INDESTRUCTIBLE исключаются) и только
-##     клетки, не входящие в другие незавершённые задания (пересечение заданий
-##     исключается: одна клетка не копается двумя заданиями).
+##     от ПЕРЕДНЕГО + режим-кисть TUNNEL/SMALL_CAVE/MEDIUM_CAVE/LARGE_CAVE) в
+##     список целевых вокселей: ширина по X — из прямоугольника, высота — от
+##     НИЖНЕЙ кромки прямоугольника (min Y): height_cells (по умолчанию высота
+##     режима: 3/4/6/6 вокселя), всё клампится по миру; z = z_start..z_start+
+##     depth-1 (z_start по умолчанию 0 — от переднего ряда; клампится так, чтобы
+##     блок depth рядов влез в 0..size.z-1); в cells попадают только копаемые
+##     материалы (MaterialDefs.is_diggable; AIR и INDESTRUCTIBLE исключаются)
+##     и только клетки, не входящие в другие незавершённые задания (пересечение
+##     заданий исключается: одна клетка не копается двумя заданиями).
 ##     Нет копаемых клеток (или depth вне 1..3, или адаптер не готов/мир ещё
 ##     не загружен) → null;
+##   - кисти/штампы (v0.11.0): analyze_stamp(anchor, mode) — чистый расчёт
+##     штампа под курсором (без побочных эффектов): внутренний объём, оболочка
+##     и основание пещеры (кольцо толщиной 1 воксель вокруг внутреннего
+##     прямоугольника × ряды Z), проёмы (клетки оболочки, соседние по X/Y
+##     4-связностью с AIR-тоннелем снаружи), список клеток задания, valid/reason;
+##     create_brush_job(anchor, mode) — постановка кисти: TUNNEL/частично
+##     выкопанный тоннель → задание на оставшиеся копаемые клетки z=0..1 (без
+##     z=2); пещера → оболочка/основание сразу пишутся в мир как INDESTRUCTIBLE
+##     (проёмы остаются AIR) с обновлением графа, затем задание на внутренний
+##     объём (копаемые клетки z=0..2) с mode = SMALL_CAVE/MEDIUM_CAVE/
+##     LARGE_CAVE. Недопустимый штамп (рамка/INDESTRUCTIBLE, вне мира, нет
+##     примыкания к тоннелю, тоннель уже прорыт, пересечение с оболочкой) →
+##     null, мир не меняется;
 ##   - реестр заданий jobs (все созданные; DONE/CANCELLED остаются историей);
 ##   - НЕСКОЛЬКО гномов на одну большую область: клетки резервируются
 ##     (DigJob.cell_claims: клетка → dwarf_id), а не задания целиком. Гномы
@@ -110,14 +122,21 @@ var _world: VoxelWorld
 var _adapter: VoxelWorldAdapter
 ## Версия графа, для которой выполнялся refresh_job_states().
 var _graph_version_seen: int = -1
+## Кеш достижимых множеств (P2-7c): ключ — версия графа + клетки ступней
+## гномов; переиспользуется в refresh_job_states/_is_remaining_accessible,
+## пока граф и позиции гномов не изменились.
+var _reach_cache_version: int = -2
+var _reach_cache_feet: Array[Vector3i] = []
+var _reach_cache_sets: Array[Dictionary] = []
 
 
 # --- Создание заданий ---
 
-## Создать задание раскопки (v0.10.0): прямоугольник [area_min_xy, area_max_xy]
+## Создать задание раскопки (v0.11.0): прямоугольник [area_min_xy, area_max_xy]
 ## (воксели XY, включительно; порядок углов не важен), глубина depth рядов Z
-## (1..3), режим p_mode (TUNNEL/SMALL_CAVE/BIG_CAVE — высота 2/4/7 вокселя от
-## НИЖНЕЙ кромки прямоугольника, min Y). height_cells > 0 — явное
+## (1..3), режим-кисть p_mode (TUNNEL/SMALL_CAVE/MEDIUM_CAVE/LARGE_CAVE —
+## высота 3/4/6/6 вокселя от НИЖНЕЙ кромки прямоугольника, min Y).
+## height_cells > 0 — явное
 ## переопределение высоты (воксели). z_start — ряд Z начала блока (P1-1,
 ## опциональный, по умолчанию 0 — поведение прежнее); клампится так, чтобы
 ## блок depth рядов влез в мир: z_start ∈ [0, size.z - min(depth, size.z)].
@@ -184,6 +203,300 @@ func create_dig_job(area_min_xy: Vector2i, area_max_xy: Vector2i, depth: int,
 	_pending_jobs.append(job)
 	job_created.emit(job)
 	return job
+
+
+# --- Кисти/штампы (v0.11.0): анализ штампа и постановка ---
+
+## Анализ штампа кисти под курсором (anchor — клетка XY; p_mode — режим-кисть)
+## БЕЗ побочных эффектов. Возвращает Dictionary:
+##   "anchor", "mode", "mode_name", "is_cave",
+##   "x_min"/"x_max"/"y_min"/"y_max" — внутренний прямоугольник (клетки XY),
+##   "footprint_min"/"footprint_max" — габарит штампа с оболочкой (для пещеры
+##        на 1 воксель шире/выше внутреннего прямоугольника со всех сторон),
+##   "width_cells"/"height_cells"/"brush_depth" — размеры кисти (константы),
+##   "rows" — фактические ряды Z (min(глубина кисти, size.z)), "depth" = rows,
+##   "z_start" = 0,
+##   "cells" — все клетки штампа (внутренность + оболочка для пещеры),
+##   "interior_cells" — клетки внутреннего объёма (цель раскопки),
+##   "shell_cells" — клетки оболочки/основания (кольцо 1 воксель × rows),
+##   "base_cells" — нижний ряд кольца (основание под внутренним объёмом),
+##   "opening_cells" — проёмы: клетки оболочки, соседние по X/Y (4-связность,
+##        тот же z) с AIR снаружи штампа (остаются AIR, не закладываются),
+##   "write_shell_cells" — клетки оболочки, которые станут INDESTRUCTIBLE
+##        (shell_cells - opening_cells),
+##   "job_cells" — клетки, которые войдут в задание (копаемые и не занятые),
+##   "occupied_cells" — клетки штампа, занятые незавершёнными заданиями,
+##   "valid": bool, "reason": String — "" | "not_ready" | "out_of_world" |
+##        "indestructible" | "already_dug" | "occupied" | "no_opening" |
+##        "no_cells".
+## Правила:
+##   - TUNNEL: внутренность = 3×3×rows (rows=min(2,size.z)); клетки z=2 не
+##     затрагиваются (задняя стенка); частично выкопанный тоннель → job_cells
+##     только оставшиеся копаемые/не занятые клетки; если таких нет (тоннель
+##     уже прорыт/AIR или в незавершённом задании) → valid=false "already_dug";
+##   - пещеры: оболочка/основание — кольцо 1 воксель вокруг внутреннего
+##     прямоугольника по всем рядам Z; INDESTRUCTIBLE в footprint (рамка мира,
+##     оболочка другой пещеры) → "indestructible"; пересечение с незавершёнными
+##     заданиями → "occupied"; нет ни одной клетки-проёма → "no_opening";
+##     нет копаемых клеток внутри → "no_cells"; внутренние AIR исключаются
+##     из задания, INDESTRUCTIBLE внутри не ставится.
+##     Проёмы считаются только по боковым/верхним клеткам оболочки (основание
+##     y == y_min-1 — НИКОГДА не проём, всегда пишется INDESTRUCTIBLE) и только
+##     по 4-связности X/Y в том же z: сосед вне footprint — AIR (выкопанный
+##     тоннель снаружи) ИЛИ сосед — клетка внутренности, уже AIR (тоннель
+##     проходит сквозь/внутрь). Передняя грань z<0/граница мира проёмом не
+##     считается. Проёмов может быть несколько (вход и выход).
+func analyze_stamp(anchor: Vector2i, p_mode: int = DigJob.Mode.TUNNEL) -> Dictionary:
+	var mode_value: int = int(_normalize_mode(p_mode))
+	var is_cave_mode: bool = DigJob.is_cave(mode_value)
+	var w: int = DigJob.get_mode_width(mode_value)
+	var h: int = DigJob.get_mode_height(mode_value)
+	var brush_depth: int = DigJob.get_mode_depth(mode_value)
+	var origin: Vector2i = DigJob.get_stamp_origin(anchor, mode_value)
+	var x_min: int = origin.x
+	var y_min: int = origin.y
+	var x_max: int = origin.x + w - 1
+	var y_max: int = origin.y + h - 1
+	var footprint_min := Vector2i(x_min, y_min)
+	var footprint_max := Vector2i(x_max, y_max)
+	if is_cave_mode:
+		footprint_min = Vector2i(x_min - 1, y_min - 1)
+		footprint_max = Vector2i(x_max + 1, y_max + 1)
+	var info: Dictionary = {
+		"anchor": anchor,
+		"mode": mode_value,
+		"mode_name": DigJob.get_mode_name(mode_value),
+		"is_cave": is_cave_mode,
+		"valid": false,
+		"reason": "not_ready",
+		"x_min": x_min,
+		"x_max": x_max,
+		"y_min": y_min,
+		"y_max": y_max,
+		"footprint_min": footprint_min,
+		"footprint_max": footprint_max,
+		"width_cells": w,
+		"height_cells": h,
+		"brush_depth": brush_depth,
+		"rows": 0,
+		"depth": 0,
+		"z_start": 0,
+		"cells": [],
+		"interior_cells": [],
+		"shell_cells": [],
+		"base_cells": [],
+		"opening_cells": [],
+		"write_shell_cells": [],
+		"job_cells": [],
+		"occupied_cells": [],
+	}
+	var adapter := _get_adapter()
+	var world_size: Vector3i = VoxelWorld.WORLD_SIZE_VOXELS
+	if adapter != null:
+		world_size = adapter.get_world_size()
+	if world_size.x <= 0 or world_size.y <= 0 or world_size.z <= 0:
+		return info
+	var rows: int = mini(brush_depth, world_size.z)
+	if rows < 1:
+		return info
+	info["rows"] = rows
+	info["depth"] = rows
+	# Клетки внутреннего объёма (порядок: z, x, y — как в create_dig_job).
+	var interior: Array[Vector3i] = []
+	for z in range(rows):
+		for x in range(x_min, x_max + 1):
+			for y in range(y_min, y_max + 1):
+				interior.append(Vector3i(x, y, z))
+	# Клетки оболочки/основания (кольцо 1 воксель вокруг внутреннего
+	# прямоугольника × rows) — только для пещер.
+	var shell: Array[Vector3i] = []
+	var base_cells: Array[Vector3i] = []
+	if is_cave_mode:
+		for z in range(rows):
+			for x in range(footprint_min.x, footprint_max.x + 1):
+				for y in range(footprint_min.y, footprint_max.y + 1):
+					if x >= x_min and x <= x_max and y >= y_min and y <= y_max:
+						continue
+					var cell := Vector3i(x, y, z)
+					shell.append(cell)
+					if y == y_min - 1:
+						base_cells.append(cell)
+	info["interior_cells"] = interior
+	info["shell_cells"] = shell
+	info["base_cells"] = base_cells
+	var all_cells: Array[Vector3i] = []
+	all_cells.append_array(interior)
+	all_cells.append_array(shell)
+	info["cells"] = all_cells
+	if adapter == null or not adapter.is_world_loaded():
+		info["reason"] = "not_ready"
+		return info
+	# Границы мира: весь штамп (внутренность + оболочка) обязан влезть в мир.
+	if footprint_min.x < 0 or footprint_min.y < 0 \
+			or footprint_max.x >= world_size.x or footprint_max.y >= world_size.y:
+		info["reason"] = "out_of_world"
+		return info
+	# INDESTRUCTIBLE в footprint (рамка мира, оболочка/основание уже стоящей
+	# пещеры) — пересекать нельзя.
+	for cell: Vector3i in all_cells:
+		if adapter.get_material(cell) == MaterialDefs.INDESTRUCTIBLE:
+			info["reason"] = "indestructible"
+			return info
+	var occupied: Dictionary = _occupied_cells()
+	var occupied_cells: Array[Vector3i] = []
+	for cell: Vector3i in all_cells:
+		if occupied.has(cell):
+			occupied_cells.append(cell)
+	info["occupied_cells"] = occupied_cells
+	if not is_cave_mode:
+		# Тоннель: клетки z=0..1; AIR и занятые незавершёнными заданиями
+		# пропускаются (частично выкопанный тоннель добирает остаток).
+		var tunnel_job_cells: Array[Vector3i] = []
+		for cell: Vector3i in interior:
+			if occupied.has(cell):
+				continue
+			if MaterialDefs.is_diggable(adapter.get_material(cell)):
+				tunnel_job_cells.append(cell)
+		info["job_cells"] = tunnel_job_cells
+		if tunnel_job_cells.is_empty():
+			info["reason"] = "already_dug"
+			return info
+		info["valid"] = true
+		info["reason"] = ""
+		return info
+	# Пещера: пересечение с незавершёнными заданиями запрещает постановку
+	# (оболочка не должна перетирать чужие клетки задания).
+	if not occupied_cells.is_empty():
+		info["reason"] = "occupied"
+		return info
+	# Проёмы (P1-2, P2-9): только клетки оболочки, КРОМЕ основания (нижний ряд
+	# y == y_min-1 — основание ВСЕГДА пишется INDESTRUCTIBLE и никогда не проём,
+	# даже если под ним AIR). Клетка оболочки — проём, если 4-сосед по X/Y (тот
+	# же z) вне footprint — AIR (уже выкопанный тоннель/пещера снаружи) ИЛИ
+	# сосед — клетка внутренности, которая уже AIR (тоннель проходит
+	# сквозь/внутрь пещеры). Открытая передняя грань z<0 и граница мира проёмом
+	# не считаются (мир замкнут рамкой). Проёмов может быть несколько (тоннель с
+	# двух противоположных сторон → вход и выход, с одной — один проём);
+	# достаточно хотя бы одного, иначе reason = "no_opening" и мир не меняется.
+	# Все не-проёмные клетки оболочки (включая основание) → INDESTRUCTIBLE.
+	var footprint: Dictionary = {}
+	for cell: Vector3i in all_cells:
+		footprint[cell] = true
+	var interior_set: Dictionary = {}
+	for cell: Vector3i in interior:
+		interior_set[cell] = true
+	var openings: Array[Vector3i] = []
+	var write_shell: Array[Vector3i] = []
+	for cell: Vector3i in shell:
+		if cell.y == y_min - 1:
+			write_shell.append(cell)
+			continue
+		var is_opening: bool = false
+		for offset: Vector3i in [Vector3i(1, 0, 0), Vector3i(-1, 0, 0),
+				Vector3i(0, 1, 0), Vector3i(0, -1, 0)]:
+			var neighbor: Vector3i = cell + offset
+			if neighbor.x < 0 or neighbor.y < 0 \
+					or neighbor.x >= world_size.x or neighbor.y >= world_size.y:
+				continue
+			if footprint.has(neighbor) and not interior_set.has(neighbor):
+				continue
+			if adapter.get_material(neighbor) == MaterialDefs.AIR:
+				is_opening = true
+				break
+		if is_opening:
+			openings.append(cell)
+		else:
+			write_shell.append(cell)
+	info["opening_cells"] = openings
+	info["write_shell_cells"] = write_shell
+	if openings.is_empty():
+		info["reason"] = "no_opening"
+		return info
+	var cave_job_cells: Array[Vector3i] = []
+	for cell: Vector3i in interior:
+		if MaterialDefs.is_diggable(adapter.get_material(cell)):
+			cave_job_cells.append(cell)
+	info["job_cells"] = cave_job_cells
+	if cave_job_cells.is_empty():
+		info["reason"] = "no_cells"
+		return info
+	info["valid"] = true
+	info["reason"] = ""
+	return info
+
+
+## Поставить кисть-штамп (anchor — клетка XY под курсором; p_mode — режим):
+##   - штамп недопустим (analyze_stamp.valid == false) → null, мир не меняется;
+##   - TUNNEL: создаётся задание на оставшиеся копаемые клетки 3×3×2
+##     (z=0..1; задний ряд z=2 не трогается);
+##   - пещера: клетки оболочки (write_shell_cells) сразу записываются в мир
+##     INDESTRUCTIBLE, проёмы (opening_cells) остаются/становятся AIR, HP этих
+##     клеток сбрасывается (clear_cell_hp), граф проходимости обновляется
+##     пакетно (update_after_cells), затем создаётся задание на внутренний
+##     объём (копаемые клетки z=0..2) с mode пещеры и габаритами внутреннего
+##     прямоугольника (height_cells = H, depth = rows).
+##   - P2-10: rows валидируется (DEPTH_MIN..DEPTH_MAX) ДО записи материалов;
+##     если create_dig_job не удалось — материалы откатываются к исходным,
+##     граф пересчитывается (атомарность).
+## Возвращает созданное задание или null.
+func create_brush_job(anchor: Vector2i, p_mode: int = DigJob.Mode.TUNNEL) -> DigJob:
+	var info: Dictionary = analyze_stamp(anchor, p_mode)
+	if not bool(info.get("valid", false)):
+		return null
+	var adapter := _get_adapter()
+	if adapter == null or not adapter.is_world_loaded():
+		return null
+	var mode_value: int = int(info.get("mode", DigJob.Mode.TUNNEL))
+	var rows: int = int(info.get("rows", 0))
+	var rect_min := Vector2i(int(info.get("x_min", 0)), int(info.get("y_min", 0)))
+	var rect_max := Vector2i(int(info.get("x_max", 0)), int(info.get("y_max", 0)))
+	var height: int = int(info.get("height_cells", 0))
+	# P2-10: валидация габаритов ДО любых записей в мир (атомарность).
+	if rows < DEPTH_MIN or rows > DEPTH_MAX or height <= 0:
+		return null
+	var changed: Array[Vector3i] = []
+	var originals: Array[Dictionary] = []
+	if bool(info.get("is_cave", false)):
+		var openings: Array[Vector3i] = _typed_stamp_cells(info.get("opening_cells", []))
+		for cell: Vector3i in openings:
+			clear_cell_hp(cell)
+			var material: int = adapter.get_material(cell)
+			if material != MaterialDefs.AIR:
+				if adapter.set_material(cell, MaterialDefs.AIR):
+					changed.append(cell)
+					originals.append({"cell": cell, "material": material})
+		var write_shell: Array[Vector3i] = _typed_stamp_cells(info.get("write_shell_cells", []))
+		for cell: Vector3i in write_shell:
+			clear_cell_hp(cell)
+			var material: int = adapter.get_material(cell)
+			if material != MaterialDefs.INDESTRUCTIBLE:
+				if adapter.set_material(cell, MaterialDefs.INDESTRUCTIBLE):
+					changed.append(cell)
+					originals.append({"cell": cell, "material": material})
+		if not changed.is_empty():
+			var graph := get_walkability_graph()
+			if graph != null and graph.is_built():
+				graph.update_after_cells(changed)
+	var job: DigJob = create_dig_job(rect_min, rect_max, rows, mode_value, height, 0)
+	if job == null and not originals.is_empty():
+		# P2-10: откат — вернуть исходные материалы и пересчитать граф.
+		for entry: Dictionary in originals:
+			var original_cell: Vector3i = entry.get("cell", Vector3i.ZERO)
+			adapter.set_material(original_cell, int(entry.get("material", MaterialDefs.AIR)))
+		var rollback_graph := get_walkability_graph()
+		if rollback_graph != null and rollback_graph.is_built():
+			rollback_graph.update_after_cells(changed)
+	return job
+
+
+## Типизированная копия списка клеток из Dictionary-результата analyze_stamp.
+func _typed_stamp_cells(raw: Variant) -> Array[Vector3i]:
+	var result: Array[Vector3i] = []
+	if raw is Array:
+		for item: Variant in (raw as Array):
+			if item is Vector3i:
+				result.append(item as Vector3i)
+	return result
 
 
 # --- Назначение и жизненный цикл ---
@@ -703,13 +1016,15 @@ func get_walkability_graph() -> WalkabilityGraph:
 
 # --- Внутреннее ---
 
-## Нормализовать режим раскопки (недопустимое значение → TUNNEL).
+## Нормализовать режим-кисть (недопустимое значение → TUNNEL).
 func _normalize_mode(value: int) -> DigJob.Mode:
 	match value:
 		DigJob.Mode.SMALL_CAVE:
 			return DigJob.Mode.SMALL_CAVE
-		DigJob.Mode.BIG_CAVE:
-			return DigJob.Mode.BIG_CAVE
+		DigJob.Mode.MEDIUM_CAVE:
+			return DigJob.Mode.MEDIUM_CAVE
+		DigJob.Mode.LARGE_CAVE:
+			return DigJob.Mode.LARGE_CAVE
 		_:
 			return DigJob.Mode.TUNNEL
 
@@ -830,18 +1145,29 @@ func _is_remaining_accessible(remaining: Array[Vector3i]) -> bool:
 	return _is_accessible_via_sets(graph, remaining, reach_sets)
 
 
-## Наборы достижимых узлов графа от стоячих позиций каждого гнома.
+## Наборы достижимых узлов графа от текущих позиций (ступней) гномов.
+## P2-7c: кеш по версии графа и клеткам ступней гномов — пока граф и позиции
+## не менялись, Dijkstra повторно не выполняется (refresh_job_states вызывает
+## этот метод многократно при неизменном графе).
 func _collect_reachable_sets(graph: WalkabilityGraph) -> Array[Dictionary]:
-	var sets: Array[Dictionary] = []
+	var empty: Array[Dictionary] = []
 	if graph == null or not graph.is_built():
-		return sets
+		return empty
+	var feet_cells: Array[Vector3i] = []
 	for dwarf: WorldDwarf in _get_dwarves():
 		if not is_instance_valid(dwarf) or not dwarf.is_inside_tree():
 			continue
 		var feet: Vector3i = dwarf.get_feet_cell()
 		if graph.has_node(feet):
-			sets.append(graph.get_reachable_nodes(feet))
-	return sets
+			feet_cells.append(feet)
+	if _reach_cache_version == graph.version and _reach_cache_feet == feet_cells:
+		return _reach_cache_sets
+	_reach_cache_version = graph.version
+	_reach_cache_feet = feet_cells
+	_reach_cache_sets = []
+	for feet: Vector3i in feet_cells:
+		_reach_cache_sets.append(graph.get_reachable_nodes(feet))
+	return _reach_cache_sets
 
 
 ## Доступна ли хотя бы одна из клеток cells из наборов достижимости reach_sets.

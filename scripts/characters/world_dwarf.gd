@@ -18,12 +18,20 @@ extends CharacterBody3D
 ##     силе 1) — MaterialDefs.get_dig_durability: SOFT 2, NORMAL 4, DENSE 7,
 ##     STONE 12, ORE 12.
 ##
-## Состояния (state): IDLE → MOVING → DIGGING.
+## Состояния (state): IDLE → MOVING ↔ CLIMBING → DIGGING (v0.11.0: добавлено
+## лазание по задней стенке z=2).
 ##   IDLE    — стоит; если мир загружен и граф построен — берёт доступное
 ##             задание у DigJobSystem (get_available_job → assign_job);
 ##   MOVING  — идёт по пути из WalkabilityGraph к рабочей позиции у цели;
 ##             кирка убрана (visible = false);
-##   DIGGING — стоит на рабочей позиции, копит прогресс копки по времени с
+##   CLIMBING — лазание по задней стенке (v0.11.0): путь идёт через узлы
+##             лазания (x, y, z=1) — гном висит на стене (z ближе к z=2,
+##             коллизия/гравитация отключены, кирка убрана), движется
+##             кинематически со скоростью speed · CLIMB_SPEED_FACTOR (0.5× от
+##             ходьбы); при достижении стоячей позиции выходит в MOVING/DIGGING
+##             (опора/пол); при исчезновении узла (стену выкопали) — перепланирует;
+##   DIGGING — стоит на рабочей позиции (или висит на позиции лазания — работа
+##             на весу с задней стенки), копит прогресс копки по времени с
 ##             эффективной силой (HP клетки — float-время в общем реестре
 ##             DigJobSystem, свойство мира); кирка анимируется циклом
 ##             hit_interval (0.8 с: замах ~75° → удар → возврат). Урон
@@ -43,6 +51,20 @@ extends CharacterBody3D
 ## рабочая позиция (graph.find_work_for_cells по незанятым клеткам); разные
 ## гномы работают над разными клетками одного задания; одна клетка — одному
 ## гному. При release/отмене/завершении резерв освобождается.
+##
+## Выбор цели с лазанием (v0.11.0): сначала добираются клетки переднего и
+## среднего рядов (z < 2 — фронт/тыл выработки); пока есть хоть одна копаемая
+## клетка z < 2, задняя стенка (z=2) не трогается. Затем клетки задней стенки
+## копаются строго сверху вниз: и дешёвый поиск соседней цели
+## (_find_adjacent_target), и планирование (_plan_next_target) разрешают
+## только ГЛОБАЛЬНО максимальную оставшуюся строку y — пока верхние клетки
+## стены не выкопаны, нижележащая стенка держит цепочку лазания от пола до
+## нужной высоты, поэтому задание пещеры реально дорабатывается и гномы не
+## застревают. Висящий гном (climb-only рабочая позиция) никогда не выкапывает
+## стену на своём XY (своя опора) — _pick_back_target/_find_adjacent_target
+## пропускают такую пару (клетка, позиция), поэтому падений висящего нет.
+## Копаемые клетки задней стенки из-за спины/над головой висящего гнома входят
+## в get_work_positions (позиции лазания в пределах досягаемости).
 ##
 ## Если копаемых клеток не осталось — задание DONE/BLOCKED (finish_or_block_job).
 ## Если незанятые клетки есть, но недостижимы — skip_job_for_dwarf + release_dwarf
@@ -66,7 +88,7 @@ extends CharacterBody3D
 ## world.get_adapter(), DigJobSystem — sibling-узел "DigJobSystem" мира,
 ## WalkabilityGraph — общий граф сцены у DigJobSystem.get_walkability_graph().
 
-enum State { IDLE, MOVING, DIGGING }
+enum State { IDLE, MOVING, DIGGING, CLIMBING }
 
 ## Результат планирования следующей цели (внутреннее).
 enum PlanResult {
@@ -139,6 +161,15 @@ const STUCK_MOVE_EPS := 0.01
 ## Пауза IDLE после неудачного планирования (освобождение задания), с.
 const IDLE_COOLDOWN := 0.3
 
+## Лазание по задней стенке (v0.11.0): доля скорости ходьбы (0.5× — медленнее).
+const CLIMB_SPEED_FACTOR := 0.5
+## Мировая Z ступней на стене, метры: клетка z=1 занимает Z [0.5, 1.0], задняя
+## стенка (грань ряда z=2) — на Z = 1.0; 0.80 — «на стене», ближе к z=2
+## (центр клетки z=1 — 0.75, капсула радиуса 0.2 касается стены).
+const CLIMB_FEET_Z := 0.80
+## Допуск прибытия в узел лазания (3D-расстояние до мировой позиции узла), м.
+const ARRIVE_CLIMB_EPS := 0.06
+
 ## Уникальный идентификатор гнома (0, 1, ...).
 @export var dwarf_id: int = 0
 ## Имя гнома (Label3D над головой): «Гном 0», «Гном 1».
@@ -200,6 +231,9 @@ var _world: VoxelWorld
 var _job_system: DigJobSystem
 var _graph: WalkabilityGraph
 var _pickaxe: Node3D
+## Гном висит/лезет по стене (v0.11.0): гравитация и коллизии с грунтом
+## отключены, движение кинематическое (см. _enter_climb_mode/_exit_climb_mode).
+var _hanging_body: bool = false
 
 
 func _ready() -> void:
@@ -229,6 +263,8 @@ func _exit_tree() -> void:
 	_swing_time = 0.0
 	_stuck_timer = 0.0
 	_idle_cooldown = 0.0
+	_hanging_body = false
+	collision_mask = COLLISION_MASK
 	_local_cell_hp.clear()
 
 
@@ -239,12 +275,15 @@ func _physics_process(delta: float) -> void:
 		velocity = Vector3.ZERO
 		_update_pickaxe_animation(delta)
 		return
-	_apply_gravity(delta)
+	if not _hanging_body:
+		_apply_gravity(delta)
 	match state:
 		State.IDLE:
 			_tick_idle(delta)
 		State.MOVING:
 			_tick_moving(delta)
+		State.CLIMBING:
+			_tick_climbing(delta)
 		State.DIGGING:
 			_tick_digging(delta)
 	_update_pickaxe_animation(delta)
@@ -257,6 +296,80 @@ static func feet_world_position(cell: Vector3i) -> Vector3:
 		(float(cell.x) + 0.5) * VoxelWorld.VOXEL_SIZE,
 		float(cell.y) * VoxelWorld.VOXEL_SIZE,
 		(float(cell.z) + 0.5) * VoxelWorld.VOXEL_SIZE)
+
+
+## Мировая позиция ступней для узла лазания (x, y, z=1): центр по X, низ по Y,
+## Z = CLIMB_FEET_Z (на задней стенке, ближе к ряду z=2).
+static func climb_world_position(cell: Vector3i) -> Vector3:
+	return Vector3(
+		(float(cell.x) + 0.5) * VoxelWorld.VOXEL_SIZE,
+		float(cell.y) * VoxelWorld.VOXEL_SIZE,
+		CLIMB_FEET_Z)
+
+
+## Состояние лазания (движение по стене).
+func is_climbing() -> bool:
+	return state == State.CLIMBING
+
+
+## Гном сейчас висит на стене (лазает или копает с позиции лазания).
+func is_hanging() -> bool:
+	if state == State.CLIMBING:
+		return true
+	if state == State.DIGGING and work_position != INVALID_CELL:
+		return _is_climb_only(work_position)
+	return false
+
+
+## Клетки-опоры на стене (позиции лазания z=1), которые гном сейчас занимает/
+## держит (P2-2): клетка ступней, рабочая позиция и текущий/следующий узлы
+## маршрута лазания. Другие гномы не выкапывают стену z=2 под этими клетками,
+## пока гном на них висит (иначе он теряет climb-узел и падает).
+func get_hanging_support_cells() -> Array[Vector3i]:
+	var result: Array[Vector3i] = []
+	if not _hanging_body:
+		return result
+	var graph := _get_graph()
+	if graph == null:
+		return result
+	var feet := _feet_cell()
+	if graph.is_climbable(feet):
+		result.append(feet)
+	if work_position != INVALID_CELL and graph.is_climbable(work_position) \
+			and not result.has(work_position):
+		result.append(work_position)
+	if not path.is_empty():
+		# Текущий и следующий узлы маршрута лазания (в т.ч. пока гном ещё в
+		# MOVING после планирования) — тоже его опоры.
+		for idx: int in [_path_index, _path_index + 1]:
+			if idx < 0 or idx >= path.size():
+				continue
+			var node: Vector3i = path[idx]
+			if graph.is_climbable(node) and not result.has(node):
+				result.append(node)
+	return result
+
+
+## Клетки-опоры (z=1) ВСЕХ других висящих гномов сцены: Vector3i → true.
+func _other_hanging_support_cells() -> Dictionary:
+	var supports: Dictionary = {}
+	var world := _get_world()
+	if world == null:
+		return supports
+	_collect_other_hanging_supports(world, supports)
+	return supports
+
+
+func _collect_other_hanging_supports(node: Node, supports: Dictionary) -> void:
+	for child in node.get_children():
+		if child is WorldDwarf:
+			var other := child as WorldDwarf
+			if other == self or not is_instance_valid(other) or not other.is_inside_tree():
+				continue
+			for cell: Vector3i in other.get_hanging_support_cells():
+				supports[cell] = true
+		else:
+			_collect_other_hanging_supports(child, supports)
 
 
 ## Стоячая клетка под ступнями гнома (по текущей мировой позиции).
@@ -301,6 +414,10 @@ func _apply_gravity(delta: float) -> void:
 func _tick_idle(delta: float) -> void:
 	velocity.x = 0.0
 	velocity.z = 0.0
+	if _hanging_body:
+		# Свободный гном не висит на стене — отпускаем стену, гравитация
+		# опустит его на пол.
+		_exit_climb_mode()
 	if _idle_cooldown > 0.0:
 		_idle_cooldown -= delta
 		return
@@ -327,9 +444,26 @@ func _tick_moving(delta: float) -> void:
 		_reset_to_idle()
 		return
 	if path.is_empty() or _path_index >= path.size() - 1:
+		# Конечная позиция стоячая, но после спуска со стены пол ещё не
+		# зарегистрирован физикой — ждём касания пола (гравитация тикает).
+		if not _is_climb_only(work_position) and not is_on_floor():
+			return
 		_arrive_at_work()
 		return
 	var next_cell: Vector3i = path[_path_index + 1]
+	# Узел маршрута мог исчезнуть (клетку выкопали/перекрыли) — перепланировать
+	# сразу, не дожидаясь STUCK_TIMEOUT.
+	var move_graph := _get_graph()
+	if move_graph != null and not move_graph.has_node(next_cell):
+		_handle_plan_result(_plan_next_target())
+		return
+	# Следующий узел — позиция лазания (или гном ещё висит на стене): переходим
+	# в состояние CLIMBING и движемся по стене кинематически.
+	if _hanging_body or _is_climb_only(next_cell):
+		_enter_climb_mode()
+		state = State.CLIMBING
+		_tick_climbing(delta)
+		return
 	var target: Vector3 = feet_world_position(next_cell)
 	var to_target: Vector3 = target - global_position
 	var flat := Vector2(to_target.x, to_target.z)
@@ -366,6 +500,104 @@ func _tick_moving(delta: float) -> void:
 		_abandon_stuck_job()
 
 
+## CLIMBING: движение по узлам лазания вдоль задней стенки (v0.11.0).
+## Гном висит на стене (коллизия/гравитация отключены), движется к следующему
+## узлу пути кинематически со скоростью speed · CLIMB_SPEED_FACTOR (0.5× от
+## ходьбы). Узел пути — позиция лазания (x, y, 1) или стоячая позиция (пол):
+## при прибытии на стоячую позицию гном слезает со стены (MOVING/DIGGING);
+## если узел исчез из графа (стену выкопали) — маршрут перепланируется.
+func _tick_climbing(delta: float) -> void:
+	velocity = Vector3.ZERO
+	if active_job == null or active_job.is_finished() or not active_job.has_worker(dwarf_id):
+		_reset_to_idle()
+		return
+	if path.is_empty() or _path_index >= path.size() - 1:
+		_finish_climb_path()
+		return
+	var graph := _get_graph()
+	var current_cell: Vector3i = path[_path_index]
+	var next_cell: Vector3i = path[_path_index + 1]
+	if graph == null or not graph.has_node(current_cell) \
+			or not graph.has_node(next_cell):
+		# Стена/узел исчезли (выкопали) — сойти со стены, снять резерв и
+		# перепланировать (claim не утекает).
+		_exit_climb_mode()
+		_release_current_claim()
+		_handle_plan_result(_plan_next_target())
+		return
+	var next_is_climb_only: bool = _is_climb_only(next_cell)
+	var target: Vector3 = climb_world_position(next_cell) if next_is_climb_only \
+		else feet_world_position(next_cell)
+	var to_target: Vector3 = target - global_position
+	var distance: float = to_target.length()
+	if distance <= ARRIVE_CLIMB_EPS:
+		# Точная фиксация в узле: иначе гном «не доезжает» до границы клетки и
+		# _feet_cell() не совпадает с work_position (копание на весу срывалось).
+		global_position = target
+		_path_index += 1
+		if _path_index >= path.size() - 1:
+			_finish_climb_path()
+		elif not next_is_climb_only:
+			# Прибыли на стоячую позицию — слезаем со стены, дальше MOVING.
+			_exit_climb_mode()
+			state = State.MOVING
+			_stuck_timer = 0.0
+			_last_position = global_position
+		return
+	var climb_speed: float = speed * CLIMB_SPEED_FACTOR
+	velocity = to_target / distance * climb_speed
+	# Защита от застревания на стене (устаревший граф / неожиданное препятствие).
+	if global_position.distance_to(_last_position) < STUCK_MOVE_EPS:
+		_stuck_timer += delta
+	else:
+		_stuck_timer = 0.0
+	_last_position = global_position
+	if _stuck_timer >= STUCK_TIMEOUT:
+		_stuck_timer = 0.0
+		_abandon_stuck_job()
+
+
+## Путь по стене закончен: если конечный узел — позиция лазания, остаёмся
+## висеть (DIGGING на весу); если стоячая — слезаем со стены (дальше MOVING
+## ждёт касания пола и переходит к DIGGING в _tick_moving/_arrive_at_work).
+func _finish_climb_path() -> void:
+	if work_position != INVALID_CELL and _is_climb_only(work_position):
+		_arrive_at_work()
+		return
+	_exit_climb_mode()
+	state = State.MOVING
+	_stuck_timer = 0.0
+	_last_position = global_position
+
+
+## Включить режим «вишу на стене»: гравитация и коллизии с грунтом отключены,
+## движение кинематическое (см. _tick_climbing).
+func _enter_climb_mode() -> void:
+	if _hanging_body:
+		return
+	_hanging_body = true
+	collision_mask = 0
+	velocity = Vector3.ZERO
+
+
+## Выключить режим «вишу на стене»: коллизии/гравитация возвращаются.
+func _exit_climb_mode() -> void:
+	if not _hanging_body:
+		return
+	_hanging_body = false
+	collision_mask = COLLISION_MASK
+
+
+## Узел графа — только позиция лазания (не стоячая): гном висит на стене.
+func _is_climb_only(cell: Vector3i) -> bool:
+	if cell == INVALID_CELL:
+		return false
+	var graph := _get_graph()
+	if graph == null:
+		return false
+	return graph.is_climbable(cell) and not graph.is_standing(cell)
+
+
 ## DIGGING: разрушение цели ПО УДАРАМ кирки (P2-5). Кирка анимируется в
 ## _update_pickaxe_animation циклом hit_interval (замах → удар → возврат); в
 ## момент удара (фаза SWING_IMPACT_END) клетка теряет hit_interval ·
@@ -382,12 +614,29 @@ func _tick_digging(delta: float) -> void:
 	if adapter == null:
 		_reset_to_idle()
 		return
-	# Гном должен стоять на своей рабочей позиции; если сбился (например,
-	# выпал из проходимой зоны / подкопал пол) — перепланировать.
-	if not is_on_floor() or _feet_cell() != work_position:
-		_release_current_claim()
-		_handle_plan_result(_plan_next_target())
-		return
+	var hanging: bool = _is_climb_only(work_position)
+	if hanging:
+		# Работа на весу с задней стенки (v0.11.0): позиция лазания должна быть
+		# ещё жива (стена за спиной не выкопана), гном висит именно на ней.
+		var climb_graph := _get_graph()
+		if climb_graph == null or not climb_graph.is_climbable(work_position) \
+				or not climb_graph.has_node(work_position) \
+				or _feet_cell() != work_position:
+			_exit_climb_mode()
+			_release_current_claim()
+			_handle_plan_result(_plan_next_target())
+			return
+		_enter_climb_mode()
+		velocity = Vector3.ZERO
+	else:
+		# Гном должен стоять на своей рабочей позиции; если сбился (например,
+		# выпал из проходимой зоны / подкопал пол) — перепланировать.
+		if _hanging_body:
+			_exit_climb_mode()
+		if not is_on_floor() or _feet_cell() != work_position:
+			_release_current_claim()
+			_handle_plan_result(_plan_next_target())
+			return
 	var job_system := _get_job_system()
 	var material: int = MaterialDefs.AIR
 	if dig_target != INVALID_CELL:
@@ -466,24 +715,109 @@ func _destroy_target_cell(adapter: VoxelWorldAdapter, material: int) -> void:
 
 
 ## Ближайшая (дешёвая, без BFS) следующая цель копания: оставшаяся незанятая
-## копаемая клетка задания — сосед текущей рабочей позиции work по X/Y в том же
-## z-ряду (Чебышёв ≤ 1, не сама work). INVALID_CELL — такой клетки нет (тогда
-## нужно полное перепланирование).
+## копаемая клетка задания, достижимая с текущей рабочей позиции work
+## (graph.get_work_positions(cell) содержит work — стоячий сосед по X/Y или
+## позиция лазания в пределах досягаемости). Приоритет (v0.11.0): пока есть
+## копаемые клетки переднего/среднего рядов (z < 2) — только они; из задней
+## стенки (z=2) разрешены ТОЛЬКО клетки глобально максимальной оставшейся
+## строки y (top-down, как в _plan_next_target), чтобы стена держала цепочку
+## лазания; висящий гном (climb-only work) не берёт клетку на своём XY (своя
+## опора). INVALID_CELL — такой клетки нет (нужно полное перепланирование).
 func _find_adjacent_target(work: Vector3i, adapter: VoxelWorldAdapter) -> Vector3i:
 	if active_job == null or work == INVALID_CELL:
 		return INVALID_CELL
+	var graph := _get_graph()
+	if graph == null:
+		return INVALID_CELL
+	var back_z: int = _back_row_z()
+	var front_exists: bool = false
+	var back_max_y: int = -1
 	for cell: Vector3i in active_job.cells:
-		if cell.z != work.z:
+		if not MaterialDefs.is_diggable(adapter.get_material(cell)):
 			continue
-		var dx: int = absi(cell.x - work.x)
-		var dy: int = absi(cell.y - work.y)
-		if dx > 1 or dy > 1 or (dx == 0 and dy == 0):
-			continue
+		if cell.z < back_z:
+			front_exists = true
+		elif cell.y > back_max_y:
+			back_max_y = cell.y
+	var work_is_climb_only: bool = _is_climb_only(work)
+	# P2-2: опоры других висящих гномов (клетки лазания z=1) — стену z=2 под
+	# ними не выкапываем, иначе сосед теряет climb-узел и падает.
+	var other_supports: Dictionary = _other_hanging_support_cells()
+	var best_back := INVALID_CELL
+	for cell: Vector3i in active_job.cells:
 		if active_job.is_cell_claimed(cell) and not active_job.is_claimed_by(cell, dwarf_id):
 			continue
-		if MaterialDefs.is_diggable(adapter.get_material(cell)):
-			return cell
-	return INVALID_CELL
+		if not MaterialDefs.is_diggable(adapter.get_material(cell)):
+			continue
+		if cell.z < back_z:
+			if front_exists and graph.get_work_positions(cell).has(work):
+				return cell
+			continue
+		if front_exists or cell.y != back_max_y:
+			continue
+		# Висящий гном не выкапывает стену на своём XY (своя опора).
+		if work_is_climb_only and cell.x == work.x and cell.y == work.y:
+			continue
+		# Стена под другим висящим гномом (P2-2) — запрещена.
+		if other_supports.has(Vector3i(cell.x, cell.y, 1)):
+			continue
+		if best_back == INVALID_CELL and graph.get_work_positions(cell).has(work):
+			best_back = cell
+	return best_back
+
+
+## Подбор (клетка, рабочая позиция, стоимость) для набора клеток задней стенки
+## z=2: один Dijkstra от feet; позиция лазания на том же XY, что и клетка
+## (стена за спиной висящего гнома), пропускается — гном не выкапывает опору
+## под собой; стоячая позиция на том же XY допустима (гном стоит на полу).
+func _pick_back_target(graph: WalkabilityGraph, feet: Vector3i,
+		cells: Array[Vector3i]) -> Dictionary:
+	var result: Dictionary = {"cell": INVALID_CELL, "work": INVALID_CELL, "distance": -1}
+	if graph == null or cells.is_empty():
+		return result
+	var distances: Dictionary = graph.get_reachable_nodes(feet)
+	if distances.is_empty():
+		return result
+	# P2-2: не выбираем клетку z=2 под другим висящим гномом (его опора z=1).
+	var other_supports: Dictionary = _other_hanging_support_cells()
+	var back_z: int = _back_row_z()
+	var best_cost: int = -1
+	for cell: Vector3i in cells:
+		if other_supports.has(Vector3i(cell.x, cell.y, 1)):
+			continue
+		var positions: Array[Vector3i] = graph.get_work_positions(cell)
+		for pos: Vector3i in positions:
+			if not distances.has(pos):
+				continue
+			var pos_is_climb_only: bool = graph.is_climbable(pos) \
+				and not graph.is_standing(pos)
+			if pos_is_climb_only and pos.x == cell.x and pos.y == cell.y:
+				# Своя стена (climb-only на том же XY) — не рушим опору.
+				continue
+			if pos_is_climb_only:
+				# Не висим перед стеной, уже зарезервированной другим гномом
+				# (его цель z=2): иначе она рухнет под нами.
+				var wall := Vector3i(pos.x, pos.y, back_z)
+				if active_job != null and active_job.is_cell_claimed(wall) \
+						and not active_job.is_claimed_by(wall, dwarf_id):
+					continue
+			var cost: int = int(distances[pos])
+			if best_cost != -1 and cost >= best_cost:
+				continue
+			best_cost = cost
+			result["cell"] = cell
+			result["work"] = pos
+			result["distance"] = cost
+	return result
+
+
+## Z заднего ряда мира (задняя стенка): size.z - 1 (для мира 3 ряда → 2).
+func _back_row_z() -> int:
+	var adapter := _get_adapter()
+	var size: Vector3i = VoxelWorld.WORLD_SIZE_VOXELS
+	if adapter != null:
+		size = adapter.get_world_size()
+	return maxi(0, size.z - 1)
 
 
 # --- Планирование цели и маршрута ---
@@ -497,7 +831,9 @@ func _plan_next_target() -> PlanResult:
 	if not active_job.has_worker(dwarf_id):
 		# Задание снято с гнома (suspend/block/cancel извне) — просто освободиться.
 		return PlanResult.NO_WORK
-	# Прежняя цель (если была) сбрасывается — новая выбирается заново.
+	# Прежняя цель (если была) сбрасывается — резерв снимается, новая цель
+	# выбирается заново (claim не утекает при перепланировании).
+	_release_current_claim()
 	dig_target = INVALID_CELL
 	work_position = INVALID_CELL
 	var adapter := _get_adapter()
@@ -514,19 +850,57 @@ func _plan_next_target() -> PlanResult:
 		return PlanResult.NOT_READY
 	var job_system := _get_job_system()
 	var all_remaining: Array[Vector3i] = []
-	var candidates: Array[Vector3i] = []
+	var back_z: int = _back_row_z()
+	var front_exists: bool = false
+	var back_max_y: int = -1
+	var front_candidates: Array[Vector3i] = []
+	var back_candidates: Array[Vector3i] = []
 	for cell: Vector3i in active_job.cells:
 		if not MaterialDefs.is_diggable(adapter.get_material(cell)):
 			continue
 		all_remaining.append(cell)
-		if not active_job.is_cell_claimed(cell) or active_job.is_claimed_by(cell, dwarf_id):
-			candidates.append(cell)
+		var unclaimed: bool = not active_job.is_cell_claimed(cell) \
+			or active_job.is_claimed_by(cell, dwarf_id)
+		if cell.z < back_z:
+			front_exists = true
+			if unclaimed:
+				front_candidates.append(cell)
+		else:
+			if cell.y > back_max_y:
+				back_max_y = cell.y
+			if unclaimed:
+				back_candidates.append(cell)
 	if all_remaining.is_empty():
 		return PlanResult.DONE
-	if candidates.is_empty():
-		return PlanResult.NO_WORK
-	var found: Dictionary = graph.find_work_for_cells(feet, candidates)
-	var target: Vector3i = found.get("cell", INVALID_CELL)
+	# Выбор цели (v0.11.0): пока есть копаемые клетки переднего/среднего рядов
+	# (z < 2) — копаем только их (задняя стенка z=2 остаётся целой и держит
+	# цепочку лазания); когда фронт выкопан — задняя стенка строго сверху вниз
+	# (только глобально максимальная оставшаяся строка y).
+	var found: Dictionary = {"cell": INVALID_CELL, "work": INVALID_CELL, "distance": -1}
+	var found_cell: Vector3i = INVALID_CELL
+	if front_exists:
+		if front_candidates.is_empty():
+			# Все оставшиеся клетки фронта заняты другими гномами.
+			return PlanResult.NO_WORK
+		found = graph.find_work_for_cells(feet, front_candidates)
+		found_cell = found.get("cell", INVALID_CELL)
+		if found_cell == INVALID_CELL:
+			return PlanResult.UNREACHABLE
+	else:
+		if back_candidates.is_empty():
+			return PlanResult.NO_WORK
+		var group: Array[Vector3i] = []
+		for cell: Vector3i in back_candidates:
+			if cell.y == back_max_y:
+				group.append(cell)
+		if group.is_empty():
+			# Все клетки верхней строки задней стенки заняты другими гномами.
+			return PlanResult.NO_WORK
+		found = _pick_back_target(graph, feet, group)
+		found_cell = found.get("cell", INVALID_CELL)
+		if found_cell == INVALID_CELL:
+			return PlanResult.UNREACHABLE
+	var target: Vector3i = found_cell
 	if target == INVALID_CELL:
 		return PlanResult.UNREACHABLE
 	var work: Vector3i = found.get("work", INVALID_CELL)
@@ -541,11 +915,14 @@ func _plan_next_target() -> PlanResult:
 	_get_cell_hp(target, adapter.get_material(target))
 	_swing_time = 0.0
 	if work == feet:
-		# Уже стоим на рабочей позиции — копаем с места.
+		# Уже на рабочей позиции (стоим или висим на стене) — копаем с места.
 		path.clear()
 		_path_index = 0
-		velocity.x = 0.0
-		velocity.z = 0.0
+		velocity = Vector3.ZERO
+		if _is_climb_only(work):
+			_enter_climb_mode()
+		else:
+			_exit_climb_mode()
 		state = State.DIGGING
 		if job_system != null:
 			job_system.mark_digging(active_job, dwarf_id)
@@ -611,6 +988,11 @@ func _arrive_at_work() -> void:
 		_release_current_claim()
 		_handle_plan_result(_plan_next_target())
 		return
+	velocity = Vector3.ZERO
+	if _is_climb_only(work_position):
+		_enter_climb_mode()
+	else:
+		_exit_climb_mode()
 	state = State.DIGGING
 	_swing_time = 0.0
 	if job_system != null and active_job != null:
@@ -636,6 +1018,7 @@ func _complete_active_job() -> void:
 		job_system.finish_or_block_job(active_job)
 	active_job = null
 	state = State.IDLE
+	_exit_climb_mode()
 	_clear_dig_state()
 	_idle_cooldown = 0.0
 
@@ -646,6 +1029,7 @@ func _reset_to_idle() -> void:
 	_release_current_claim()
 	active_job = null
 	state = State.IDLE
+	_exit_climb_mode()
 	_clear_dig_state()
 	_idle_cooldown = IDLE_COOLDOWN
 
@@ -685,7 +1069,7 @@ func _update_pickaxe_animation(delta: float) -> void:
 		_swing_time = fmod(_swing_time + delta, cycle)
 		_pickaxe.rotation.z = deg_to_rad(_swing_angle_deg(_swing_time / cycle))
 	else:
-		_pickaxe.visible = state != State.MOVING
+		_pickaxe.visible = state != State.MOVING and state != State.CLIMBING
 		_pickaxe.rotation.z = deg_to_rad(PICKAXE_REST_ANGLE_DEG)
 
 

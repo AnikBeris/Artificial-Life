@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Копать: кирка (инструмент «Копание», кисть Тоннель 3×3×2) -->
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="#2b3140" stroke="#59627a" stroke-width="2"/>
+  <!-- рукоять -->
+  <rect x="29" y="16" width="6" height="40" rx="3" fill="#b07a3c" stroke="#6f4a20" stroke-width="1.5" transform="rotate(35 32 32)"/>
+  <!-- головка кирки -->
+  <path d="M13 22 Q32 6 51 22 L47 28 Q32 16 17 28 Z" fill="#c9d1dc" stroke="#7f8899" stroke-width="1.5"/>
+  <!-- блик на головке -->
+  <path d="M22 20 Q32 12 42 20" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" opacity="0.7"/>
+</svg>

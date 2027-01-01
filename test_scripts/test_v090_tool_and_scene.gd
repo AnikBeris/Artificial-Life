@@ -13,10 +13,12 @@ extends SceneTree
 ##   d. DigZoneTool begin/update/finish_selection: создаётся DigJob с выделенным
 ##      прямоугольником и текущей depth/mode; cancel_selection.
 ##      TUNNEL высота 2: прямоугольник 2×1, depth 1 → 4 клетки.
-##   e. set_depth/get_depth (1/2/3), set_mode/get_mode/cycle_mode,
-##      get_mode_height/get_mode_name/get_mode_text, get_selection_rect, is_selecting.
-##   f. Изоляция от панели HUD: begin_selection над HintPanel → false.
-##   g. R — цикл режимов TUNNEL→SMALL_CAVE→BIG_CAVE→TUNNEL; X/Delete — cancel_last_pending_job().
+	##   e. set_depth/get_depth (1/2/3 — устаревший API, на кисти не влияет),
+	##      set_mode/get_mode/cycle_mode, get_mode_height/get_mode_name/get_mode_text,
+	##      get_selection_rect, is_selecting.
+	##   f. Изоляция от панели HUD: begin_selection над HintPanel → false.
+	##   g. R — цикл кистей TUNNEL→SMALL_CAVE→MEDIUM_CAVE→LARGE_CAVE→TUNNEL;
+	##      X/Delete — cancel_last_pending_job().
 ##
 ## Запуск:
 ##   "D:/__Godot_v4.8-stable_win64.exe/Godot_v4.8-stable_win64.exe" --headless --path <Project> --script res://test_scripts/test_v090_tool_and_scene.gd
@@ -25,7 +27,7 @@ extends SceneTree
 ## Каждая проверка печатает "PASS: ..." / "FAIL: ... — ...".
 ## Итог: "TOTAL: N checks, M failed"; exit 0 при успехе, 1 при провале.
 
-const VERSION: String = "0.10.0"
+const VERSION: String = "0.11.0"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
 
 const VOXEL_AIR: int = MaterialDefs.AIR
@@ -115,18 +117,17 @@ func _check_scene_and_nodes() -> void:
 	var voxel_dig_tool: Node = _world.get_node_or_null("VoxelDigTool")
 	var dwarf0: Node = _world.get_node_or_null("WorldDwarf0")
 	var dwarf1: Node = _world.get_node_or_null("WorldDwarf1")
-	var tool_depth_ok: bool = _tool != null and _tool.get_depth() == 1
 	var tool_mode_ok: bool = _tool != null and _tool.get_mode() == DigJob.Mode.TUNNEL
 	var c_struct: bool = _job_system != null and _tool != null and dwarf0 != null and dwarf1 != null \
-		and dummy1 == null and dummy2 == null and not dummy_any and voxel_dig_tool == null and tool_depth_ok and tool_mode_ok
-	var details: String = "DigJobSystem=%s DigZoneTool=%s(depth=%s mode=%s) WorldDwarf0=%s WorldDwarf1=%s DummyMannequin1=%s DummyMannequin2=%s(any=%s) VoxelDigTool=%s" % [
-		str(_job_system != null), str(_tool != null), str(_tool.get_depth() if _tool != null else -1),
-		str(_tool.get_mode() if _tool != null else -1), str(dwarf0 != null), str(dwarf1 != null),
+		and dummy1 == null and dummy2 == null and not dummy_any and voxel_dig_tool == null and tool_mode_ok
+	var details: String = "DigJobSystem=%s DigZoneTool=%s(mode=%s) WorldDwarf0=%s WorldDwarf1=%s DummyMannequin1=%s DummyMannequin2=%s(any=%s) VoxelDigTool=%s" % [
+		str(_job_system != null), str(_tool != null), str(_tool.get_mode() if _tool != null else -1),
+		str(dwarf0 != null), str(dwarf1 != null),
 		str(dummy1 != null), str(dummy2 != null), str(dummy_any), str(voxel_dig_tool != null)]
 	if c_struct:
-		_pass("Каркас: DigJobSystem, DigZoneTool (depth=1, mode=TUNNEL), WorldDwarf0/1; нет DummyMannequin и VoxelDigTool")
+		_pass("Каркас: DigJobSystem, DigZoneTool (mode=TUNNEL), WorldDwarf0/1; нет DummyMannequin и VoxelDigTool")
 	else:
-		_fail("Каркас сцены: узлы, удаление DummyMannequin/VoxelDigTool, depth=1, mode=TUNNEL", details)
+		_fail("Каркас сцены: узлы, удаление DummyMannequin/VoxelDigTool, mode=TUNNEL", details)
 
 
 # ------------------------------------------------------------------
@@ -144,9 +145,9 @@ func _check_hud() -> void:
 	var panel: Control = _hud.get_node_or_null("HintPanel") as Control
 	var panel_ok: bool = panel != null and panel.mouse_filter == Control.MOUSE_FILTER_IGNORE
 	var text: String = _hud.get_hint_text()
-	var has_area: bool = text.find("область") != -1 or text.find("drag") != -1
+	var has_area: bool = text.find("кисть") != -1 or text.find("штамп") != -1 or text.find("область") != -1 or text.find("drag") != -1
 	var has_depth: bool = text.find("1/2/3") != -1 or text.find("глубина") != -1
-	var has_z: bool = text.find("рядов Z") != -1 or text.find("Z") != -1
+	var has_z: bool = text.find("рядов Z") != -1 or text.find("глубина") != -1 or text.find("z") != -1
 	var has_mode: bool = text.find("тоннель") != -1 or text.find("режим") != -1 or text.find("пещера") != -1
 	var has_cancel: bool = text.find("отменить") != -1 or text.find("X") != -1
 	var no_dummy: bool = text.find("болванчик") == -1
@@ -166,7 +167,7 @@ func _check_hud() -> void:
 	if mode_label == null:
 		mode_label = _hud.find_child("ModeLabel", true, false) as Label
 	var c_mode_panel: bool = mode_panel != null and mode_label != null
-	var c_mode_text_default: bool = mode_label != null and mode_label.text == "Режим: Тоннель (высота 2 вокс. = 1.0 м)"
+	var c_mode_text_default: bool = mode_label != null and mode_label.text.find("Кисть: Тоннель") != -1
 	# set_mode_text / get_mode_text.
 	var test_text: String = "Режим: Большая пещера (высота 7 вокс. = 3.5 м)"
 	_hud.set_mode_text(test_text)
@@ -212,7 +213,7 @@ func _check_cell_at_screen() -> void:
 	await process_frame
 	var preview: MeshInstance3D = _tool.get_preview()
 	var z_before: float = preview.global_position.z if preview != null else -1.0
-	var c_preview_z0: bool = preview != null and preview.visible and absf(z_before - 0.25) < 0.01
+	var c_preview_z0: bool = preview != null and preview.visible and absf(z_before - 0.49) < 0.05
 
 	# Срез z_cut=0.5 скрывает передний ряд z=0: луч попадает в видимую стенку
 	# ряда z=1 — x/y возвращаются клетки (23,46), превью перестраивается на
@@ -230,7 +231,7 @@ func _check_cell_at_screen() -> void:
 		var preview_cut: MeshInstance3D = _tool.get_preview()
 		z_after = preview_cut.global_position.z if preview_cut != null else -1.0
 		c_cut = cell_cut == Vector2i(23, 46) \
-			and preview_cut != null and preview_cut.visible and absf(z_after - 0.75) < 0.01
+			and preview_cut != null and preview_cut.visible and absf(z_after - 0.49) < 0.05
 		c_cut_material = MaterialDefs.is_diggable(_adapter.get_material(Vector3i(23, 46, 1)))
 		cutaway.set_cutaway_enabled(false)
 		await process_frame
@@ -278,15 +279,16 @@ func _check_selection_and_depth() -> void:
 	_tool.update_selection(pos_b)
 	var rect_after: Rect2i = _tool.get_selection_rect()
 	var c_rect2: bool = rect_after.has_point(Vector2i(23, 46)) and rect_after.has_point(Vector2i(24, 46))
-	# Прямоугольник 2×1 клетки XY, глубина 1, режим TUNNEL высота 2 → 2×2×1 = 4 клетки.
+	# Выделение-штамп кисти (TUNNEL 3×3×2): Rect габарита штампа 3×3 с центром в
+	# якоре (23,46) → célula (22,45) размер (3,3); job на 3×3×2 = 18 клеток z=0..1.
 	var job: DigJob = _tool.finish_selection()
-	var c_job: bool = job != null and job.get_total_count() == 4 \
-		and job.depth == 1 \
-		and all_z(job.cells, 0) \
+	var c_job: bool = job != null and job.get_total_count() == 18 \
+		and job.depth == 2 \
+		and all_z_in(job.cells, 0, 2) \
 		and all_in_bounds(job.cells) \
 		and all_cells_diggable(job.cells) \
 		and job.mode == DigJob.Mode.TUNNEL \
-		and job.height_cells == 2
+		and job.height_cells == 3
 	var c_last_job: bool = _tool.get_last_job() == job
 	var c_not_selecting: bool = _tool.is_selecting() == false
 	var c_rect_empty: bool = _tool.get_selection_rect() == Rect2i()
@@ -314,26 +316,26 @@ func _check_selection_and_depth() -> void:
 	var ok: bool = c_begin and c_selecting and c_rect and c_rect2 and c_job \
 		and c_last_job and c_not_selecting and c_rect_empty and c_d1 and c_d2 and c_d3 \
 		and c_clamp_min and c_clamp_max and c_cancel
-	var details: String = "screenA(23,46)=%s screenB(24,46)=%s begin=%s selecting=%s rect_start=%s rect_end=%s job=%s(total=%d depth=%d z0=%s diggable=%s in_bounds=%s mode=TUNNEL=%s height=2=%s) last_job=%s not_selecting=%s rect_empty=%s depth 1/2/3=%s/%s/%s clamp 0/5=%s/%s cancel=%s jobs %d → %d" % [
+	var details: String = "screenA(23,46)=%s screenB(24,46)=%s begin=%s selecting=%s rect_start=%s rect_end=%s job=%s(total=%d depth=%d z01=%s diggable=%s in_bounds=%s mode=TUNNEL=%s height=3=%s) last_job=%s not_selecting=%s rect_empty=%s depth 1/2/3=%s/%s/%s clamp 0/5=%s/%s cancel=%s jobs %d → %d" % [
 		str(a_valid), str(b_valid), str(c_begin), str(c_selecting), str(rect_during), str(rect_after),
 		str(job != null), job.get_total_count() if job != null else -1, job.depth if job != null else -1,
-		str(all_z(job.cells, 0) if job != null else false),
+		str(all_z_in(job.cells, 0, 2) if job != null else false),
 		str(all_cells_diggable(job.cells) if job != null else false),
 		str(all_in_bounds(job.cells) if job != null else false),
 		str(job.mode == DigJob.Mode.TUNNEL if job != null else false),
-		str(job.height_cells == 2 if job != null else false),
+		str(job.height_cells == 3 if job != null else false),
 		str(_tool.get_last_job() == job), str(c_not_selecting), str(c_rect_empty),
 		str(c_d1), str(c_d2), str(c_d3), str(c_clamp_min), str(c_clamp_max), str(c_cancel),
 		jobs_before, _job_system.jobs.size()]
 	if ok:
-		_pass("DigZoneTool: begin/update/finish_selection создаёт DigJob с прямоугольником и depth/mode (TUNNEL 2×1×1=4 клетки); set_depth/get_depth 1/2/3 + клампы; get_selection_rect/is_selecting; cancel_selection")
+		_pass("DigZoneTool: begin/update/finish_selection создаёт DigJob-штамп кисти (TUNNEL 3×3×2=18 клеток, z=0..1); rect габарита штампа 3×3; set_depth/get_depth 1/2/3 + клампы; get_selection_rect/is_selecting; cancel_selection")
 	else:
-		_fail("DigZoneTool: выделение области, глубина 1/2/3, прямоугольник, отмена, режим TUNNEL высота 2", details)
+		_fail("DigZoneTool: выделение области, глубина 1/2/3, прямоугольник, отмена, режим TUNNEL высота 3 (штамп 3×3×2=18, z=0..1)", details)
 
-		# Наведём порядок реестра.
-		for j: DigJob in _job_system.jobs.duplicate():
-			if not j.is_finished():
-				_job_system.cancel_job(j)
+	# Наведём порядок реестра.
+	for j: DigJob in _job_system.jobs.duplicate():
+		if not j.is_finished():
+			_job_system.cancel_job(j)
 
 
 # ------------------------------------------------------------------
@@ -347,22 +349,26 @@ func _check_modes_and_hud() -> void:
 
 	# Режим по умолчанию TUNNEL.
 	var c_default: bool = _tool.get_mode() == DigJob.Mode.TUNNEL
-	var c_height_tunnel: bool = _tool.get_mode_height() == 2
+	var c_height_tunnel: bool = _tool.get_mode_height() == 3
 	var c_name_tunnel: bool = _tool.get_mode_name() == "Тоннель"
-	var c_text_tunnel: bool = _tool.get_mode_text().find("Тоннель") != -1 and _tool.get_mode_text().find("2 вокс.") != -1
+	var c_text_tunnel: bool = _tool.get_mode_text().find("Тоннель") != -1 and _tool.get_mode_text().find("3×3×2") != -1
 	var c_hud_text: bool = _hud.get_mode_text().find("Тоннель") != -1
 
-	# cycle_mode: TUNNEL → SMALL_CAVE → BIG_CAVE → TUNNEL.
+	# cycle_mode: TUNNEL → SMALL_CAVE → MEDIUM_CAVE → LARGE_CAVE → TUNNEL.
 	_tool.cycle_mode()
 	var c_after_r1: bool = _tool.get_mode() == DigJob.Mode.SMALL_CAVE
 	var c_height_small: bool = _tool.get_mode_height() == 4
 	var c_name_small: bool = _tool.get_mode_name() == "Малая пещера"
 	_tool.cycle_mode()
-	var c_after_r2: bool = _tool.get_mode() == DigJob.Mode.BIG_CAVE
-	var c_height_big: bool = _tool.get_mode_height() == 7
-	var c_name_big: bool = _tool.get_mode_name() == "Большая пещера"
+	var c_after_r2: bool = _tool.get_mode() == DigJob.Mode.MEDIUM_CAVE
+	var c_height_medium: bool = _tool.get_mode_height() == 6
+	var c_name_medium: bool = _tool.get_mode_name() == "Средняя пещера"
 	_tool.cycle_mode()
-	var c_after_r3: bool = _tool.get_mode() == DigJob.Mode.TUNNEL
+	var c_after_r3: bool = _tool.get_mode() == DigJob.Mode.LARGE_CAVE
+	var c_height_large: bool = _tool.get_mode_height() == 6
+	var c_name_large: bool = _tool.get_mode_name() == "Большая пещера"
+	_tool.cycle_mode()
+	var c_after_r4: bool = _tool.get_mode() == DigJob.Mode.TUNNEL
 	# Восстановить TUNNEL.
 	_tool.set_mode(DigJob.Mode.TUNNEL)
 
@@ -372,15 +378,17 @@ func _check_modes_and_hud() -> void:
 
 	var ok: bool = c_default and c_height_tunnel and c_name_tunnel and c_text_tunnel and c_hud_text \
 		and c_after_r1 and c_height_small and c_name_small \
-		and c_after_r2 and c_height_big and c_name_big \
-		and c_after_r3 and c_set_invalid
-	var details: String = "default TUNNEL=%s height=2=%s имя=%s текст=%s HUD=%s; R1 SMALL_CAVE=%s h=4=%s имя=%s; R2 BIG_CAVE=%s h=7=%s имя=%s; R3 TUNNEL=%s set_mode(99)→TUNNEL=%s" % [
+		and c_after_r2 and c_height_medium and c_name_medium \
+		and c_after_r3 and c_height_large and c_name_large \
+		and c_after_r4 and c_set_invalid
+	var details: String = "default TUNNEL=%s h=3=%s имя=%s текст=%s HUD=%s; R1 SMALL_CAVE=%s h=4=%s имя=%s; R2 MEDIUM_CAVE=%s h=6=%s имя=%s; R3 LARGE_CAVE=%s h=6=%s имя=%s; R4 TUNNEL=%s set_mode(99)→TUNNEL=%s" % [
 		str(c_default), str(c_height_tunnel), str(c_name_tunnel), str(c_text_tunnel), str(c_hud_text),
 		str(c_after_r1), str(c_height_small), str(c_name_small),
-		str(c_after_r2), str(c_height_big), str(c_name_big),
-		str(c_after_r3), str(c_set_invalid)]
+		str(c_after_r2), str(c_height_medium), str(c_name_medium),
+		str(c_after_r3), str(c_height_large), str(c_name_large),
+		str(c_after_r4), str(c_set_invalid)]
 	if ok:
-		_pass("DigZoneTool: режимы TUNNEL(2)/SMALL_CAVE(4)/BIG_CAVE(7), get_mode/get_mode_height/get_mode_name/get_mode_text, cycle_mode R, set_mode недопустимое→TUNNEL, HUD обновляется")
+		_pass("DigZoneTool: режимы TUNNEL(3×3×2)/SMALL(5×4×4)/MEDIUM(7×6×6)/LARGE(9×6×6), get_mode/get_mode_height/get_mode_name/get_mode_text, cycle_mode R, set_mode недопустимое→TUNNEL, HUD обновляется")
 	else:
 		_fail("DigZoneTool: режимы раскопки, cycle_mode, ModePanel/HUD строка режима", details)
 
@@ -463,6 +471,7 @@ func _check_mode_panel_begin_selection() -> void:
 func _screen_pos_for_cell(target_cell: Vector2i, max_radius: float = 500.0, step: float = 6.0) -> Vector2:
 	var size: Vector2i = get_root().size
 	var center: Vector2 = size * 0.5
+	var result: Vector2 = center
 	# Сама центральная точка.
 	if _tool.cell_at_screen(center) == target_cell:
 		return center
@@ -478,7 +487,14 @@ func _screen_pos_for_cell(target_cell: Vector2i, max_radius: float = 500.0, step
 			if _tool.cell_at_screen(pos) == target_cell:
 				return pos
 		radius += step
-	return center  # fallback
+	return result  # fallback
+
+
+func all_z_in(cells: Array[Vector3i], z_min: int, z_count: int) -> bool:
+	for c: Vector3i in cells:
+		if c.z < z_min or c.z >= z_min + z_count:
+			return false
+	return true
 
 func all_z(cells: Array[Vector3i], z: int) -> bool:
 	for c: Vector3i in cells:

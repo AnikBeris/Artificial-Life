@@ -42,7 +42,7 @@ extends SceneTree
 ## В конце печатается итог "TOTAL: N checks, M failed".
 ## Процесс завершается кодом 0 (все проверки пройдены) или 1 (есть провалы).
 
-const VERSION: String = "0.10.0"
+const VERSION: String = "0.11.0"
 
 const PATH_MAIN_TSCN: String = "res://scenes/ui/main.tscn"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
@@ -804,15 +804,15 @@ func _check_hud() -> void:
 	var text: String = hud.get_hint_text()
 	var has_zoom: bool = text.find("колесо") != -1 or text.find("зум") != -1
 	var has_tilt: bool = text.find("[ / ]") != -1 or text.find("наклон") != -1
-	var has_area: bool = text.find("область") != -1 or text.find("drag") != -1
+	var has_area: bool = text.find("кисть") != -1 or text.find("штамп") != -1 or text.find("область") != -1 or text.find("drag") != -1
 	var has_depth: bool = text.find("1/2/3") != -1 or text.find("глубина") != -1
 	var no_mannequin: bool = text.find("болванчик") == -1
 	var ok: bool = panel_ok and has_zoom and has_tilt and has_area and has_depth and no_mannequin
-	var details: String = "panel.mouse_filter = %s (IGNORE = %d, OK = %s); hint содержит зум = %s, наклон = %s, область/драг = %s, глубина 1/2/3 = %s, без болванчиков = %s; hint = \"%s\"" % [
+	var details: String = "panel.mouse_filter = %s (IGNORE = %d, OK = %s); hint содержит зум = %s, наклон = %s, кисть/штамп = %s, глубина 1/2/3 = %s, без болванчиков = %s; hint = \"%s\"" % [
 		str(panel.mouse_filter if panel != null else -1), Control.MOUSE_FILTER_IGNORE, str(panel_ok),
 		str(has_zoom), str(has_tilt), str(has_area), str(has_depth), str(no_mannequin), text]
 	if ok:
-		_pass("HUD: панель mouse_filter = IGNORE, текст подсказки обновлён (раскопки областью, глубина 1/2/3, наклон/зум)")
+		_pass("HUD: панель mouse_filter = IGNORE, текст подсказки обновлён (кисти/штампы, глубина 1/2/3, наклон/зум)")
 	else:
 		_fail("HUD: панель и текст подсказки", details)
 
@@ -970,14 +970,16 @@ func _check_dig_tool_click_tilt() -> void:
 	var c_begin: bool = tool.is_selecting()
 	tool.update_selection(pos)
 	var job: DigJob = tool.finish_selection()
-	var c_job: bool = job != null and job.get_total_count() > 0 and job.depth == 1 \
+	var c_job: bool = job != null and job.get_total_count() == 18 and job.depth == 2 \
+		and job.height_cells == 3 \
 		and all_cells_diggable_destruct(job.cells) and job_system.jobs.has(job)
 	var c_not_selecting: bool = tool.is_selecting() == false
 
 	var ok: bool = c_proj and c_begin and c_job and c_not_selecting
-	var details: String = "cell_at_screen(центр-около)=( %s ) валидная=%s; begin_selection=%s is_selecting=%s; job=%s(total=%d depth=%d все копаемые=%s в реестре=%s); jobs %d → %d; не выделяется после finish=%s" % [
+	var details: String = "cell_at_screen(центр-около)=( %s ) валидная=%s; begin_selection=%s is_selecting=%s; job=%s(total=%d depth=%d height=%d все копаемые=%s в реестре=%s); jobs %d → %d; не выделяется после finish=%s" % [
 		str(cell_at_pos), str(c_proj), str(c_begin), str(tool.is_selecting()),
 		str(job != null), job.get_total_count() if job != null else -1, job.depth if job != null else -1,
+		job.height_cells if job != null else -1,
 		str(all_cells_diggable_destruct(job.cells) if job != null else false),
 		str(job_system.jobs.has(job) if job != null else false),
 		jobs_before, job_system.jobs.size(), str(c_not_selecting)]
@@ -986,7 +988,7 @@ func _check_dig_tool_click_tilt() -> void:
 	if job != null and not job.is_finished():
 		job_system.cancel_job(job)
 	if ok:
-		_pass("DigZoneTool: выделение области под наклонной камерой создаёт DigJob с копаемыми клетками в реестре DigJobSystem")
+		_pass("DigZoneTool: выделение области под наклонной камерой создаёт DigJob с копаемыми клетками в реестре DigJobSystem (тоннель 18 клеток, depth=2, height=3)")
 	else:
 		_fail("DigZoneTool: выделение области создаёт задание в DigJobSystem", details)
 

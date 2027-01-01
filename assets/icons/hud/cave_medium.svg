@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Средняя пещера 7×6×6: арка побольше -->
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="#2b3140" stroke="#59627a" stroke-width="2"/>
+  <path d="M17 52 L17 34 A15 15 0 0 1 47 34 L47 52 Z" fill="#12151c" stroke="#c9d1dc" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M23 52 L23 36 A9 9 0 0 1 41 36 L41 52 Z" fill="#3b4252"/>
+</svg>

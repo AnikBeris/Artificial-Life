@@ -137,12 +137,12 @@ func _check_area_selection_create_job() -> void:
 		return
 	var jobs_before: int = _job_system.jobs.size()
 
-	# Область 3×3 по XY (x 24..26, y 44..45), глубина 1, режим TUNNEL (высота 2 от y=44: y=44,45)
-	# → 3×2×1 = 6 клеток (все камень под полом пещеры, z=0).
+	# Область 3×2 по XY (x 24..26, y 44..45), глубина 1, режим TUNNEL (высота 3 от y=44: y=44,45,46)
+	# → 3×3×1 = 9 клеток (все камень под полом пещеры, z=0).
 	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 45), 1)
 	var c_job: bool = job != null and job.get_total_count() > 0
-	var c_cells: bool = c_job and job.get_total_count() == 6 \
-		and job.depth == 1 and job.height_cells == 2 \
+	var c_cells: bool = c_job and job.get_total_count() == 9 \
+		and job.depth == 1 and job.height_cells == 3 \
 		and job.mode == DigJob.Mode.TUNNEL \
 		and all_cells_diggable(job.cells)
 	var c_registry: bool = c_job and _job_system.jobs.has(job)
@@ -156,7 +156,7 @@ func _check_area_selection_create_job() -> void:
 		str(all_cells_diggable(job.cells) if job != null else false), str(c_registry), str(c_pending),
 		jobs_before, _job_system.jobs.size()]
 	if ok:
-		_pass("Критерий (1),(4): выделение области 3×2 XY, depth=1, TUNNEL → DigJob 6 клеток в реестре, PENDING")
+		_pass("Критерий (1),(4): выделение области 3×2 XY, depth=1, TUNNEL → DigJob 9 клеток в реестре, PENDING")
 	else:
 		_fail("Критерий (1),(4): выделение области X/Y и создание задания после подтверждения", details)
 

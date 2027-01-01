@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Малая пещера 5×4×4: небольшая арка -->
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="#2b3140" stroke="#59627a" stroke-width="2"/>
+  <path d="M23 52 L23 38 A9 9 0 0 1 41 38 L41 52 Z" fill="#12151c" stroke="#c9d1dc" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M27 52 L27 39 A5 5 0 0 1 37 39 L37 52 Z" fill="#3b4252"/>
+</svg>

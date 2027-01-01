@@ -19,8 +19,10 @@ extends RefCounted
 ##   - резервирование клеток: cell_claims (Vector3i → dwarf_id) — одна клетка
 ##     не назначается двум гномам; claim_cell/release_cell/release_dwarf_cells,
 ##     get_unclaimed_cells/get_claimed_cells/is_cell_claimed/is_claimed_by;
-##   - режим раскопки mode (TUNNEL / SMALL_CAVE / BIG_CAVE) и высота выработки
-##     height_cells от нижней кромки выделенного прямоугольника XY;
+##   - режим-кисть mode (v0.11.0: TUNNEL / SMALL_CAVE / MEDIUM_CAVE /
+##     LARGE_CAVE) и высота выработки height_cells от нижней кромки
+##     выделенного прямоугольника XY; размеры кистей (ширина × высота ×
+##     глубина по Z) — статические константы и get_mode_* API:
 ##   - cells — оставшиеся целевые клетки (разрушенная клетка удаляется из cells
 ##     в mark_cell_done; total_count — снимок общего числа клеток на момент
 ##     создания, done_count — сколько разрушено; get_remaining_count() =
@@ -28,17 +30,32 @@ extends RefCounted
 ##
 ## Строгая типизация; сеттеры/геттеры — явный API для отладки/проверок.
 
-## Режим раскопки — определяет высоту выработки (воксели, от нижней кромки
-## выделенного прямоугольника XY):
-##   TUNNEL     — тоннель, высота 2 вокселя (1.0 м);
-##   SMALL_CAVE — малая пещера, высота 4 вокселя (2.0 м);
-##   BIG_CAVE   — большая пещера, высота 7 вокселей (3.5 м).
-enum Mode { TUNNEL, SMALL_CAVE, BIG_CAVE }
+## Режим-кисть раскопки (v0.11.0 «Кисти, пещеры, лазание»): размеры кисти
+## (ширина X × высота Y × глубина Z) задаются константами режима:
+##   TUNNEL       — тоннель 3×3×2: 3×3 в плоскости X/Y, глубина 2 ряда (z=0..1);
+##                  задний ряд z=2 остаётся задней стенкой;
+##   SMALL_CAVE   — малая пещера: внутренность 5×4, глубина 4;
+##   MEDIUM_CAVE  — средняя пещера: внутренность 7×6, глубина 6;
+##   LARGE_CAVE   — большая пещера: внутренность 9×6, глубина 6.
+## Глубина пещер 4/6/6 — параметр кисти «на будущее»: пока мир 3 ряда Z,
+## фактические ряды задания = min(глубина кисти, world_z) (см. get_mode_rows).
+enum Mode { TUNNEL, SMALL_CAVE, MEDIUM_CAVE, LARGE_CAVE }
 
-## Высота режимов раскопки в вокселях (1 воксель = 0.5 м).
-const TUNNEL_HEIGHT := 2
+## Ширина кистей в вокселях (по X).
+const TUNNEL_WIDTH := 3
+const SMALL_CAVE_WIDTH := 5
+const MEDIUM_CAVE_WIDTH := 7
+const LARGE_CAVE_WIDTH := 9
+## Высота кистей в вокселях (по Y; 1 воксель = 0.5 м).
+const TUNNEL_HEIGHT := 3
 const SMALL_CAVE_HEIGHT := 4
-const BIG_CAVE_HEIGHT := 7
+const MEDIUM_CAVE_HEIGHT := 6
+const LARGE_CAVE_HEIGHT := 6
+## Глубина кистей в вокселях (по Z; параметр кисти, клампится по размеру мира).
+const TUNNEL_DEPTH := 2
+const SMALL_CAVE_DEPTH := 4
+const MEDIUM_CAVE_DEPTH := 6
+const LARGE_CAVE_DEPTH := 6
 
 ## Состояния задания (ТЗ v0.10.0):
 enum State {
@@ -108,26 +125,105 @@ var cell_claims: Dictionary = {}
 
 # --- Статические помощники режимов ---
 
-## Высота режима раскопки в вокселях (TUNNEL 2, SMALL_CAVE 4, BIG_CAVE 7).
+## Ширина режима-кисти в вокселях (TUNNEL 3, SMALL_CAVE 5, MEDIUM_CAVE 7,
+## LARGE_CAVE 9).
+static func get_mode_width(value: int) -> int:
+	match value:
+		Mode.SMALL_CAVE:
+			return SMALL_CAVE_WIDTH
+		Mode.MEDIUM_CAVE:
+			return MEDIUM_CAVE_WIDTH
+		Mode.LARGE_CAVE:
+			return LARGE_CAVE_WIDTH
+		_:
+			return TUNNEL_WIDTH
+
+
+## Высота режима-кисти в вокселях (TUNNEL 3, SMALL_CAVE 4, MEDIUM_CAVE 6,
+## LARGE_CAVE 6).
 static func get_mode_height(value: int) -> int:
 	match value:
 		Mode.SMALL_CAVE:
 			return SMALL_CAVE_HEIGHT
-		Mode.BIG_CAVE:
-			return BIG_CAVE_HEIGHT
+		Mode.MEDIUM_CAVE:
+			return MEDIUM_CAVE_HEIGHT
+		Mode.LARGE_CAVE:
+			return LARGE_CAVE_HEIGHT
 		_:
 			return TUNNEL_HEIGHT
 
 
-## Русское имя режима раскопки (для HUD/превью).
+## Глубина режима-кисти по Z в вокселях (TUNNEL 2, SMALL_CAVE 4, MEDIUM_CAVE 6,
+## LARGE_CAVE 6) — параметр кисти; фактические ряды = min(depth, world_z).
+static func get_mode_depth(value: int) -> int:
+	match value:
+		Mode.SMALL_CAVE:
+			return SMALL_CAVE_DEPTH
+		Mode.MEDIUM_CAVE:
+			return MEDIUM_CAVE_DEPTH
+		Mode.LARGE_CAVE:
+			return LARGE_CAVE_DEPTH
+		_:
+			return TUNNEL_DEPTH
+
+
+## Фактическое число рядов Z задания/штампа: min(глубина кисти, world_z)
+## (мир 3 ряда → пещеры 4/6/6 занимают все 3 ряда z=0..2, тоннель — z=0..1).
+static func get_mode_rows(value: int, world_z: int) -> int:
+	var rows_z: int = maxi(1, world_z)
+	return clampi(mini(get_mode_depth(value), rows_z), 1, rows_z)
+
+
+## Русское имя режима-кисти (для HUD/превью/подсказок).
 static func get_mode_name(value: int) -> String:
 	match value:
 		Mode.SMALL_CAVE:
 			return "Малая пещера"
-		Mode.BIG_CAVE:
+		Mode.MEDIUM_CAVE:
+			return "Средняя пещера"
+		Mode.LARGE_CAVE:
 			return "Большая пещера"
 		_:
 			return "Тоннель"
+
+
+## Строка размеров кисти «Ш×В×Г» в вокселях: «3×3×2», «5×4×4», «7×6×6», «9×6×6».
+static func get_mode_size_text(value: int) -> String:
+	return "%d×%d×%d" % [
+		get_mode_width(value), get_mode_height(value), get_mode_depth(value)]
+
+
+## Габарит штампа с оболочкой в плоскости XY (клетки): тоннель — внутренность
+## 3×3; пещеры — внутренний прямоугольник + оболочка толщиной 1 воксель с
+## каждой стороны: (width + 2)×(height + 2) (5×4 → 7×6, 7×6 → 9×8, 9×6 → 11×8).
+## Используется для шага drag-штампов (P2-1), чтобы соседние пещеры не
+## перекрывались оболочкой.
+static func get_footprint_size(value: int) -> Vector2i:
+	var w: int = get_mode_width(value)
+	var h: int = get_mode_height(value)
+	if is_cave(value):
+		return Vector2i(w + 2, h + 2)
+	return Vector2i(w, h)
+
+
+## Пещерная ли это кисть (SMALL_CAVE / MEDIUM_CAVE / LARGE_CAVE): true для
+## пещер (ставят оболочку/основание), false для TUNNEL.
+static func is_cave(value: int) -> bool:
+	return value == Mode.SMALL_CAVE or value == Mode.MEDIUM_CAVE \
+		or value == Mode.LARGE_CAVE
+
+
+## Левый-нижний угол внутреннего прямоугольника штампа (x_min, y_min) для
+## клетки-якоря anchor (клетка под курсором):
+##   TUNNEL     — 3×3 с центром в клетке курсора (anchor - 1 по X и Y);
+##   пещеры     — нижняя кромка на уровне клетки курсора (y_min = anchor.y),
+##                центр по X на курсоре (anchor.x - width/2; ширина нечётная).
+static func get_stamp_origin(anchor: Vector2i, value: int) -> Vector2i:
+	var w: int = get_mode_width(value)
+	var h: int = get_mode_height(value)
+	if is_cave(value):
+		return Vector2i(anchor.x - w / 2, anchor.y)
+	return Vector2i(anchor.x - w / 2, anchor.y - h / 2)
 
 
 # --- id / cells / state ---

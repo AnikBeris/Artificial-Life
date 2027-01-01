@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Большая пещера 9×6×6: широкая арка с двойным контуром -->
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="#2b3140" stroke="#59627a" stroke-width="2"/>
+  <path d="M11 52 L11 30 A21 21 0 0 1 53 30 L53 52 Z" fill="#12151c" stroke="#c9d1dc" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M18 52 L18 32 A14 14 0 0 1 46 32 L46 52 Z" fill="#3b4252"/>
+  <path d="M24 52 L24 34 A8 8 0 0 1 40 34 L40 52 Z" fill="#12151c"/>
+</svg>

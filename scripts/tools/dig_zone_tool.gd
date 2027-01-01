@@ -1,78 +1,68 @@
 class_name DigZoneTool
 extends Node
-## Инструмент игрока «Раскопки» (v0.10.0 «Система копания гномами»; level-spec
-## §7, §2, §3): выделение области в плоскости X/Y + глубина Z 1/2/3 ряда +
-## режим раскопки (высота выработки от нижней кромки выделения). Заменяет в
-## сцене voxel_world временный VoxelDigTool (сам VoxelDigTool остаётся в
-## проекте для legacy-теста test_destruct и старых сцен не трогает).
+## Инструмент игрока «Раскопки / кисти» (v0.11.0 «Кисти, пещеры, лазание»;
+## level-spec §7, §2, §3). Заменяет в сцене voxel_world временный VoxelDigTool
+## (сам VoxelDigTool остаётся в проекте для legacy-теста test_destruct и
+## старых сцен не трогает).
 ##
-## Выделение (ЛКМ нажать → вести → отпустить):
-##   1. Экранная точка → луч камеры (project_ray_origin/project_ray_normal) →
-##      VoxelWorldAdapter.raycast_surface(from, direction, RAY_MAX_DISTANCE):
-##      берётся клетка РЕАЛЬНОЙ видимой поверхности грунта (с учётом наклона
-##      ортокамеры и cutaway). Fallback (луч не попал в поверхность) — проекция
-##      на плоскость z = 0. Из клетки поверхности берутся X/Y с клампом по миру.
-##   2. Режимы раскопки (клавиша R — цикл, текущий режим в HUD и превью):
-##        TUNNEL     — тоннель, высота 2 вокселя (1.0 м);
-##        SMALL_CAVE — малая пещера, высота 4 вокселя (2.0 м);
-##        BIG_CAVE   — большая пещера, высота 7 вокселей (3.5 м).
-##      Ширина — из прямоугольника drag по X; высота отсчитывается от НИЖНЕЙ
-##      кромки прямоугольника (min Y) вверх; глубина по Z — клавиши 1/2/3
-##      (depth рядов Z от ряда клетки поверхности: z_start..z_start+depth-1,
-##      где z_start = resolve_z_start(hit_z, depth, size.z) — блок depth рядов
-##      сдвигается внутрь мира так, чтобы влезть в 0..size.z-1); всё клампится
-##      по миру.
-##   3. Превью контура раскопки (перед отпусканием мыши) — по клеткам объёма
-##      цветовая классификация (TileState):
-##        ЗЕЛЁНЫЙ  — копаемый материал и есть доступный подход (достижимая
-##                   рабочая позиция по WalkabilityGraph от текущих позиций гномов);
-##        ЖЁЛТЫЙ   — клетка копаемая, но сейчас недоступна (подхода нет; станет
-##                   доступна после прокладки прохода);
-##        КРАСНЫЙ  — раскопка запрещена (INDESTRUCTIBLE/рамка, граница уровня,
-##                   вне мира);
-##        AIR      — пустота (копать нечего, не подсвечивается).
-##      API классификации: classify_cells(rect, mode, depth, z_start) -> Dictionary,
-##      get_volume_cells(...), get_preview_classification(), get_preview_colors(),
-##      get_preview_materials(), get_preview_states().
-##      Единый расчёт объёма (P1-1): _resolve_volume(rect, mode, depth, hit_z) —
-##      его используют превью, классификация, get_volume_cells и
-##      finish_selection; z_start всегда клампится так, чтобы блок depth рядов
-##      влез в мир (resolve_z_start), поэтому превью, классификация и созданное
-##      задание копают ОДНИ И ТЕ ЖЕ ряды Z.
-##   4. ЛКМ release (finish_selection) — создание задания:
-##      DigJobSystem.create_dig_job(min_xy, max_xy, depth, mode, 0, z_start)
-##      (z_start — ряд из того же расчёта объёма; null — копаемых клеток нет,
-##      ничего не создаётся).
-##   5. ПКМ или Esc — отмена выделения/превью (задание не создаётся).
-##   6. X или Delete — отменить последнее невыполненное задание игрока
-##      (PENDING/ASSIGNED/SUSPENDED; MOVING/DIGGING работающего гнома не трогаем):
-##      DigJobSystem.cancel_last_pending_job() / cancel_last_pending_job().
-##   7. Курсор над панелью VoxelHUD (HintPanel или ModePanel — все панели HUD,
-##      VoxelHUD.is_point_over_hud()) — выделение не начинается.
+## Кисти-штампы (режим R — цикл, показывается в ModePanel и тулбаре VoxelHUD):
+##   TUNNEL       «Тоннель»         — 3×3 в плоскости X/Y, глубина 2 ряда Z
+##                                    (z=0..1; задний ряд z=2 — задняя стенка);
+##   SMALL_CAVE   «Малая пещера»    — внутренность 5×4, глубина 4 (в мире
+##                                    min(4, 3) = 3 ряда z=0..2);
+##   MEDIUM_CAVE  «Средняя пещера»  — внутренность 7×6, глубина 6 (3 ряда);
+##   LARGE_CAVE   «Большая пещера»  — внутренность 9×6, глубина 6 (3 ряда).
+## Размеры кистей — константы DigJob (get_mode_width/height/depth), фактические
+## ряды — min(глубина, world_z) (DigJob.get_mode_rows). Глубина Z клавишами
+## 1/2/3 больше НЕ выбирается (depth/set_depth/get_depth оставлены как
+## устаревший API для совместимости и на кисти не влияют).
 ##
-## Превью-объём (строится в плоскости ряда Z клетки поверхности, чтобы не
-## «плыть» при наклоне камеры и cutaway):
-##   - ZonePreview — полупрозрачный BoxMesh габаритов (ширина X × высота режима
-##     × depth·0.5) от нижней кромки выделения, с клампом по миру;
-##   - ZonePreviewGrid — каркас ImmediateMesh: сетка клеток на передней грани,
-##     контур каждого ряда Z и 4 ребра вдоль Z;
-##   - ZonePreviewCells — ImmediateMesh цветных квадов по клеткам объёма
-##     (зелёный/жёлтый/красный), по одному кваду на переднюю грань клетки.
+## Якорь штампа (клетка под курсором):
+##   - тоннель — 3×3 с центром в клетке курсора (anchor - 1 по X/Y);
+##   - пещеры  — внутренний прямоугольник: нижняя кромка на уровне клетки
+##     курсора (пол пещеры на линии курсора), центр по X — на курсоре;
+##   - штамп не заходит на рамку INDESTRUCTIBLE/вне мира/оболочку чужой пещеры
+##     (иначе красный/запрет, задание не создаётся).
+##
+## Управление:
+##   - ЛКМ — поставить кисть (штамп) в точку под курсором: клик = один штамп;
+##     drag ЛКМ — штампы с шагом, равным размеру кисти, без дублей;
+##   - ПКМ / Esc — отменить выделение (задание не создаётся);
+##   - R — цикл кистей; G — инструмент «Копание» (кисть Тоннель 3×3×2);
+##   - X / Delete — cancel_last_pending_job (последнее невыполненное задание);
+##   - клики/клавиши над панелями VoxelHUD (HintPanel, ModePanel, ToolPanel —
+##     VoxelHUD.is_point_over_hud()) выделение не начинают.
+##
+## Превью штампа (под курсором / во время выделения):
+##   - ZonePreview — полупрозрачный BoxMesh габаритов штампа (пещера — вместе с
+##     оболочкой): ЗЕЛЁНЫЙ, если штамп можно поставить, КРАСНЫЙ — если запрещён;
+##   - ZonePreviewGrid — каркас ImmediateMesh: сетка клеток на передней грани
+##     z=0, контур каждого ряда Z и 4 ребра вдоль Z (зелёный/красный);
+##   - ZonePreviewCells — ImmediateMesh цветных квадов по клеткам штампа:
+##     зелёный — клетки, которые будут выкопаны и доступны; жёлтый — копаемые,
+##     но сейчас недоступные (станут доступны после подхода); красный —
+##     неразрушимая порода/рамка/вне мира/уже выкопанный тоннель/пересечение с
+##     оболочкой пещеры/оболочка пещеры; AIR — без подсветки.
+##   Основной акцент — зелёная зона раскопки; объём и квады видны с
+##   ортографической камеры под наклоном 30° (квады чуть впереди передней грани
+##   клеток, BoxMesh сдвинут на 1 см к камере).
+##
+## Классификация/API (v0.11.0):
+##   classify_cells(anchor, mode) -> Dictionary (см. описание метода);
+##   get_stamp_cells(anchor, mode), get_preview_classification(),
+##   get_preview_states(), get_preview_colors(), get_preview_materials();
+##   постановка: begin_selection/update_selection/finish_selection (ЛКМ),
+##   stamp_at(cell), stamp_at_screen(screen_pos);
+##   режимы: set_mode/get_mode/cycle_mode/select_dig_tool, get_mode_width/
+##   height/depth/rows/name/size_text/text/tool_id;
+##   устаревшее: set_depth/get_depth, resolve_rows/resolve_z_start,
+##   get_volume_cells(rect, mode, depth, z_start).
 ##
 ## Ввод не конфликтует с камерой (колесо — зум, СКМ — панорама, [ ] /
 ## PageUp/PageDown — наклон) и CutawayController (C, +/−): инструмент
-## обрабатывает ЛКМ/ПКМ/Esc/1/2/3/R/X/Delete в _unhandled_input.
-##
-## Программный API (для зондов/отладки): cell_at_screen(), begin_selection(),
-## update_selection(), finish_selection(), cancel_selection(), set_depth(),
-## get_depth(), set_mode(), get_mode(), cycle_mode(), get_mode_height(),
-## get_mode_name(), get_mode_text(), classify_cells(), get_volume_cells(),
-## resolve_rows(), resolve_z_start(), get_preview_classification(),
-## get_preview_colors(), get_preview_materials(), get_preview_states(),
-## cancel_last_pending_job(), is_selecting(), get_selection_rect(),
-## get_last_job(), get_preview(), get_preview_cells_node().
+## обрабатывает ЛКМ/ПКМ/Esc/G/R/X/Delete в _unhandled_input.
 
-## Допустимая глубина раскопки по Z (ряды от переднего).
+## Допустимая глубина раскопки по Z (устаревший API, ряды от переднего).
 const DEPTH_MIN := 1
 const DEPTH_MAX := 3
 ## Нет клетки (промах луча / нет камеры).
@@ -86,47 +76,56 @@ const RAY_MAX_DISTANCE := 500.0
 ## Размер вокселя (дублирует VoxelWorld.VOXEL_SIZE для читаемости формул).
 const VOXEL_SIZE: float = VoxelWorld.VOXEL_SIZE
 
-## Классификация клетки объёма раскопки для превью (ТЗ v0.10.0).
+## Классификация клетки штампа для превью (v0.10.0/v0.11.0).
 enum CellState {
 	AIR,          ## пустота — копать нечего (в превью не подсвечивается).
 	ACCESSIBLE,   ## копаемый материал + есть доступный подход (ЗЕЛЁНЫЙ).
 	INACCESSIBLE, ## копаемый материал, но подхода сейчас нет (ЖЁЛТЫЙ).
-	FORBIDDEN,    ## раскопка запрещена: INDESTRUCTIBLE/рамка/вне мира (КРАСНЫЙ).
+	FORBIDDEN,    ## раскопка запрещена: INDESTRUCTIBLE/рамка/вне мира/запрет (КРАСНЫЙ).
 }
 
-## Цвета превью клеток: зелёный — доступно, жёлтый — недоступно сейчас,
-## красный — запрещено.
-const COLOR_ACCESSIBLE := Color(0.20, 0.90, 0.25, 0.85)
-const COLOR_INACCESSIBLE := Color(1.00, 0.85, 0.10, 0.85)
-const COLOR_FORBIDDEN := Color(0.95, 0.15, 0.12, 0.85)
+## Цвета превью клеток: зелёный — доступно и будет выкопано, жёлтый — недоступно
+## сейчас, красный — запрещено/неразрушимая оболочка.
+const COLOR_ACCESSIBLE := Color(0.18, 0.92, 0.28, 0.88)
+const COLOR_INACCESSIBLE := Color(1.00, 0.85, 0.10, 0.88)
+const COLOR_FORBIDDEN := Color(0.95, 0.15, 0.12, 0.88)
 
-## Текущая глубина раскопки по Z: 1..3 ряда от переднего (клавиши 1/2/3).
+## Устаревшая глубина раскопки по Z (клавиши 1/2/3 больше не меняют; на кисти
+## не влияет — оставлено для совместимости API).
 @export var depth: int = 1
-## Текущий режим раскопки (клавиша R — цикл): TUNNEL/SMALL_CAVE/BIG_CAVE.
+## Текущая кисть-режим (клавиша R — цикл): TUNNEL/SMALL_CAVE/MEDIUM_CAVE/LARGE_CAVE.
 @export var mode: DigJob.Mode = DigJob.Mode.TUNNEL
-## Цвет полупрозрачного объёма превью (яркий).
-@export var preview_color: Color = Color(1.0, 0.78, 0.15, 0.32)
-## Цвет каркасной сетки превью.
-@export var grid_color: Color = Color(1.0, 0.95, 0.55, 0.95)
+## Цвет полупрозрачного объёма превью (яркий зелёный — основной акцент).
+@export var preview_color: Color = Color(0.15, 0.85, 0.30, 0.30)
+## Цвет объёма превью, когда штамп поставить нельзя (красный).
+@export var preview_forbidden_color: Color = Color(0.95, 0.15, 0.12, 0.26)
+## Цвет каркасной сетки превью (зелёный).
+@export var grid_color: Color = Color(0.35, 1.0, 0.45, 0.95)
+## Цвет каркасной сетки запрещённого штампа (красный).
+@export var grid_forbidden_color: Color = Color(1.0, 0.30, 0.25, 0.95)
+
+## Изменён режим-кисть (R / G / клик по иконке тулбара / set_mode).
+signal mode_changed(mode: int)
 
 var _world: VoxelWorld
 var _job_system: DigJobSystem
 ## Идёт ли выделение (ЛКМ зажата от press до release).
 var _selecting: bool = false
+## Клетка-якорь в начале жеста (press) и текущая клетка-якорь под курсором.
 var _start_cell: Vector2i = INVALID_CELL_XY
-var _end_cell: Vector2i = INVALID_CELL_XY
-## Ряд Z клеток поверхности: старта/конца выделения и клетки под курсором
-## (определяет плоскость превью — там, куда реально попал луч).
-var _start_z: int = 0
-var _end_z: int = 0
-var _hover_z: int = 0
-## Клетка под курсором (hover-превью одиночной клетки × depth).
+var _current_anchor: Vector2i = INVALID_CELL_XY
+## Клетка под курсором (hover-превью штампа).
 var _hover_cell: Vector2i = INVALID_CELL_XY
 var _has_hover: bool = false
 ## Последнее созданное задание (для отладки/зондов; null — не создавалось).
 var _last_job: DigJob
 ## Последняя классификация клеток превью (результат classify_cells).
 var _classification: Dictionary = {}
+## Штампы, поставленные в текущем жесте drag: anchor → true и anchor → DigJob
+## (без дублей: один и тот же якорь не штампуется дважды).
+var _stamped_anchors: Dictionary = {}
+var _stamped_jobs: Dictionary = {}
+var _last_stamp_anchor: Vector2i = INVALID_CELL_XY
 
 var _preview: MeshInstance3D
 var _preview_grid: MeshInstance3D
@@ -137,16 +136,14 @@ var _cells_material: StandardMaterial3D
 var _box_mesh: BoxMesh
 var _grid_mesh: ImmediateMesh
 var _cells_mesh: ImmediateMesh
-## Последний показанный прямоугольник/глубина/ряд/режим/версия графа/ступни
-## гномов — чтобы не перестраивать меш каждый кадр, когда ничего не изменилось.
-## Ступни гномов в ключе кеша (P2-1): цвета классификации зависят от
-## достижимости от текущих позиций гномов (_get_reachable_sets).
-var _shown_rect: Rect2i = Rect2i()
-var _shown_rows: int = -1
-var _shown_z_start: int = -1
+## Последний показанный штамп (якорь/режим/ряды/valid/версия графа/ступни
+## гномов) — чтобы не перестраивать меш каждый кадр, когда ничего не изменилось.
+var _shown_anchor: Vector2i = INVALID_CELL_XY
 var _shown_mode: int = -1
-var _shown_height: int = -1
+var _shown_rows: int = -1
+var _shown_valid: bool = false
 var _shown_graph_version: int = -2
+var _shown_occupancy_sig: int = 0
 var _shown_feet: Array[Vector3i] = []
 ## Кеш достижимых множеств графа от позиций гномов (ключ — версия графа и
 ## клетки ступней гномов).
@@ -171,8 +168,7 @@ func _process(_delta: float) -> void:
 	if _preview == null:
 		return
 	# Во время выделения hover-клетка не пересчитывается (выделение важнее), но
-	# превью всё равно обновляется — цвета зависят от текущих позиций гномов
-	# (P2-1: при сдвиге гномов classification/цвета пересобираются).
+	# превью всё равно обновляется — цвета зависят от текущих позиций гномов.
 	if not _selecting:
 		_update_hover(get_viewport().get_mouse_position())
 	_refresh_preview()
@@ -208,12 +204,9 @@ func _unhandled_input(event: InputEvent) -> void:
 		# physical_keycode — чтобы клавиши работали независимо от раскладки.
 		var code: int = key.physical_keycode if key.physical_keycode != KEY_NONE else key.keycode
 		match code:
-			KEY_1, KEY_KP_1:
-				set_depth(1)
-			KEY_2, KEY_KP_2:
-				set_depth(2)
-			KEY_3, KEY_KP_3:
-				set_depth(3)
+			KEY_G:
+				select_dig_tool()
+				get_viewport().set_input_as_handled()
 			KEY_R:
 				cycle_mode()
 				get_viewport().set_input_as_handled()
@@ -226,7 +219,7 @@ func _unhandled_input(event: InputEvent) -> void:
 					get_viewport().set_input_as_handled()
 
 
-# --- Программный API ---
+# --- Программный API: выделение/штампы ---
 
 ## Клетка XY (воксели [0..127]×[0..95]) под экранной точкой: луч камеры
 ## попадает в реальную видимую поверхность грунта (VoxelWorldAdapter.
@@ -244,66 +237,58 @@ func cell_at_screen(screen_pos: Vector2) -> Vector2i:
 		clampi(cell.y, 0, size.y - 1))
 
 
-## Начать выделение в экранной точке (ЛКМ press / программно). false — курсор
-## над панелью VoxelHUD или точка не проецируется ни на поверхность, ни на
-## плоскость z = 0.
+## Начать выделение-штамп в экранной точке (ЛКМ press / программно). false —
+## курсор над панелью VoxelHUD или точка не проецируется ни на поверхность,
+## ни на плоскость z = 0. Запоминает клетку-якорь; штамп ставится в
+## finish_selection (клик) или по шагу кисти при drag (update_selection).
 func begin_selection(screen_pos: Vector2) -> bool:
 	if _is_over_hud(screen_pos):
 		return false
 	var hit := _surface_cell_at_screen(screen_pos)
 	if hit == INVALID_CELL:
 		return false
-	var cell := _clamped_xy(hit)
+	var anchor := _clamped_xy(hit)
 	_selecting = true
-	_start_cell = cell
-	_end_cell = cell
-	_start_z = hit.z
-	_end_z = hit.z
+	_start_cell = anchor
+	_current_anchor = anchor
+	_stamped_anchors.clear()
+	_stamped_jobs.clear()
+	_last_stamp_anchor = INVALID_CELL_XY
 	_has_hover = false
 	_refresh_preview()
 	return true
 
 
 ## Обновить конец выделения (движение мыши при зажатой ЛКМ / программно).
+## При drag ЛКМ штампы ставятся с шагом, равным размеру кисти (без дублей).
 func update_selection(screen_pos: Vector2) -> void:
 	if not _selecting:
 		return
 	var hit := _surface_cell_at_screen(screen_pos)
 	if hit == INVALID_CELL:
 		return
-	_end_cell = _clamped_xy(hit)
-	_end_z = hit.z
+	_current_anchor = _clamped_xy(hit)
+	_maybe_stamp_during_drag(_current_anchor)
 	_refresh_preview()
 
 
-## Завершить выделение (ЛКМ release / программно) и создать задание раскопки
-## через DigJobSystem.create_dig_job(min_xy, max_xy, depth, mode, 0, z_start),
-## где z_start — ряд из того же расчёта объёма (P1-1), что и превью/классификация:
-## блок depth рядов сдвигается внутрь мира (resolve_z_start), задание копает
-## z = z_start..z_start+depth-1. Возвращает созданное задание или null
-## (выделения нет / нет копаемых клеток).
+## Завершить выделение (ЛКМ release / программно): клик без движения ставит
+## один штамп в якорь; при drag штамп в точке отпускания ставится, если он ещё
+## не ставился. Возвращает созданное задание (null — штамп запрещён/пуст).
 func finish_selection() -> DigJob:
 	if not _selecting:
 		return null
 	_selecting = false
-	var rect := _selection_rect()
-	# Ряд клетки поверхности, от которого считалось превью, — до сброса состояния.
-	var hit_z: int = _start_z
+	var anchor: Vector2i = _current_anchor
+	var job: DigJob = null
+	if anchor != INVALID_CELL_XY:
+		job = _stamp_drag_anchor(anchor)
 	_start_cell = INVALID_CELL_XY
-	_end_cell = INVALID_CELL_XY
-	_start_z = 0
-	_end_z = 0
+	_current_anchor = INVALID_CELL_XY
+	_stamped_anchors.clear()
+	_stamped_jobs.clear()
+	_last_stamp_anchor = INVALID_CELL_XY
 	_refresh_preview()
-	if rect.size.x <= 0 or rect.size.y <= 0:
-		return null
-	var job_system := _get_job_system()
-	if job_system == null:
-		return null
-	var volume: Dictionary = _resolve_volume(rect, int(mode), depth, hit_z, false)
-	var z_start: int = int(volume.get("z_start", 0))
-	var job: DigJob = job_system.create_dig_job(
-		rect.position, rect.end - Vector2i.ONE, depth, mode, 0, z_start)
-	_last_job = job
 	return job
 
 
@@ -311,72 +296,134 @@ func finish_selection() -> DigJob:
 func cancel_selection() -> void:
 	_selecting = false
 	_start_cell = INVALID_CELL_XY
-	_end_cell = INVALID_CELL_XY
-	_start_z = 0
-	_end_z = 0
+	_current_anchor = INVALID_CELL_XY
+	_stamped_anchors.clear()
+	_stamped_jobs.clear()
+	_last_stamp_anchor = INVALID_CELL_XY
 	_has_hover = false
 	_refresh_preview()
 
 
-## Установить глубину раскопки (кламп 1..3) и обновить превью.
+## Поставить кисть (штамп) в клетку XY (клэмп по миру): создаёт задание
+## (тоннель — остаток копаемых клеток 3×3×2; пещера — оболочка/основание +
+## задание на внутренний объём) через DigJobSystem.create_brush_job().
+## Возвращает Job или null (штамп запрещён/нечего копать).
+func stamp_at(cell: Vector2i) -> DigJob:
+	if _world == null:
+		return null
+	var job_system := _get_job_system()
+	if job_system == null:
+		return null
+	var anchor := _clamp_xy(cell)
+	var job: DigJob = job_system.create_brush_job(anchor, int(mode))
+	_last_job = job
+	return job
+
+
+## Поставить кисть в точку экрана (луч → клетка → stamp_at).
+func stamp_at_screen(screen_pos: Vector2) -> DigJob:
+	if _is_over_hud(screen_pos):
+		return null
+	var cell := cell_at_screen(screen_pos)
+	if cell == INVALID_CELL_XY:
+		return null
+	return stamp_at(cell)
+
+
+## Устаревший API: установить глубину (кламп 1..3). На кисти не влияет —
+## глубина задаётся кистью (TUNNEL 2, пещеры 4/6/6 → min с world_z).
 func set_depth(value: int) -> void:
 	depth = clampi(value, DEPTH_MIN, DEPTH_MAX)
 	_refresh_preview()
 
 
-## Текущая глубина раскопки (1..3).
+## Устаревший API: текущая глубина (1..3).
 func get_depth() -> int:
 	return depth
 
 
-## Установить режим раскопки (TUNNEL/SMALL_CAVE/BIG_CAVE; недопустимое → TUNNEL),
-## обновить превью и HUD.
+## Установить кисть-режим (TUNNEL/SMALL_CAVE/MEDIUM_CAVE/LARGE_CAVE;
+## недопустимое → TUNNEL), обновить превью и HUD (ModePanel + тулбар).
 func set_mode(value: int) -> void:
 	var next_mode: DigJob.Mode = _normalize_mode(value)
-	if mode == next_mode:
-		return
-	mode = next_mode
-	_refresh_preview()
+	var changed: bool = mode != next_mode
+	if changed:
+		mode = next_mode
+		_refresh_preview()
+		mode_changed.emit(int(mode))
 	_update_hud_mode()
 
 
-## Текущий режим раскопки.
+## Текущий режим-кисть.
 func get_mode() -> DigJob.Mode:
 	return mode
 
 
-## Переключить режим по кругу: TUNNEL → SMALL_CAVE → BIG_CAVE → TUNNEL.
+## Переключить кисть по кругу:
+## TUNNEL → SMALL_CAVE → MEDIUM_CAVE → LARGE_CAVE → TUNNEL.
 func cycle_mode() -> void:
 	match mode:
 		DigJob.Mode.TUNNEL:
 			set_mode(DigJob.Mode.SMALL_CAVE)
 		DigJob.Mode.SMALL_CAVE:
-			set_mode(DigJob.Mode.BIG_CAVE)
+			set_mode(DigJob.Mode.MEDIUM_CAVE)
+		DigJob.Mode.MEDIUM_CAVE:
+			set_mode(DigJob.Mode.LARGE_CAVE)
 		_:
 			set_mode(DigJob.Mode.TUNNEL)
 
 
-## Высота текущего режима в вокселях (2/4/7).
+## Инструмент «Копание» (горячая клавиша G / кнопка DigButton): кисть Тоннель
+## 3×3×2; синхронизирует HUD (подсветка активной кнопки, ModePanel).
+func select_dig_tool() -> void:
+	set_mode(DigJob.Mode.TUNNEL)
+
+
+## Ширина текущей кисти в вокселях (3/5/7/9).
+func get_mode_width() -> int:
+	return DigJob.get_mode_width(int(mode))
+
+
+## Высота текущей кисти в вокселях (3/4/6/6).
 func get_mode_height() -> int:
 	return DigJob.get_mode_height(int(mode))
 
 
-## Русское имя текущего режима («Тоннель»/«Малая пещера»/«Большая пещера»).
+## Глубина текущей кисти по Z (параметр кисти: 2/4/6/6).
+func get_mode_depth() -> int:
+	return DigJob.get_mode_depth(int(mode))
+
+
+## Фактические ряды Z текущей кисти: min(глубина кисти, world_z).
+func get_mode_rows() -> int:
+	var size: Vector3i = _world_size()
+	return DigJob.get_mode_rows(int(mode), size.z)
+
+
+## Русское имя текущей кисти («Тоннель»/«Малая пещера»/...).
 func get_mode_name() -> String:
 	return DigJob.get_mode_name(int(mode))
 
 
-## Строка режима для HUD/превью: «Режим: Тоннель (высота 2 вокс. = 1.0 м)».
+## Размеры текущей кисти «Ш×В×Г» вокселей: «3×3×2», «5×4×4», «7×6×6», «9×6×6».
+func get_mode_size_text() -> String:
+	return DigJob.get_mode_size_text(int(mode))
+
+
+## Строка кисти для HUD/ModePanel: «Кисть: Тоннель (3×3×2 вокс.)».
 func get_mode_text() -> String:
-	var height_cells: int = get_mode_height()
-	return "Режим: %s (высота %d вокс. = %.1f м)" % [
-		get_mode_name(), height_cells, float(height_cells) * VOXEL_SIZE]
+	return "Кисть: %s (%s вокс.)" % [get_mode_name(), get_mode_size_text()]
 
 
-## Отменить последнее невыполненное задание игрока (X/Delete): делегирует
-## DigJobSystem.cancel_last_pending_job() (PENDING/ASSIGNED/SUSPENDED;
-## работающий гном в MOVING/DIGGING не трогается). Возвращает отменённое
-## задание или null.
+## Идентификатор кнопки тулбара VoxelHUD для текущей кисти.
+func get_mode_tool_id() -> String:
+	return VoxelHUD.mode_to_tool_id(int(mode))
+
+
+## Отменить последнее невыполненное задание игрока (X/Delete / кнопка
+## CancelButton): делегирует DigJobSystem.cancel_last_pending_job()
+## (PENDING/ASSIGNED/SUSPENDED; работающий гном в MOVING/DIGGING не трогается).
+## Возвращает отменённое задание или null.
 func cancel_last_pending_job() -> DigJob:
 	var job_system := _get_job_system()
 	if job_system == null:
@@ -384,17 +431,18 @@ func cancel_last_pending_job() -> DigJob:
 	return job_system.cancel_last_pending_job()
 
 
-## Идёт ли сейчас выделение.
+## Идёт ли сейчас выделение (ЛКМ зажата).
 func is_selecting() -> bool:
 	return _selecting
 
 
-## Текущий прямоугольник выделения (клетки XY, включительно; пустой Rect2i,
+## Прямоугольник внутреннего объёма текущего штампа (клетки XY; пустой Rect2i,
 ## если выделения нет).
 func get_selection_rect() -> Rect2i:
-	if not _selecting:
+	if not _selecting or _current_anchor == INVALID_CELL_XY:
 		return Rect2i()
-	return _selection_rect()
+	var origin: Vector2i = DigJob.get_stamp_origin(_current_anchor, int(mode))
+	return Rect2i(origin, Vector2i(get_mode_width(), get_mode_height()))
 
 
 ## Последнее созданное задание (null — ещё не создавалось).
@@ -407,49 +455,39 @@ func get_preview() -> MeshInstance3D:
 	return _preview
 
 
+## Узел каркаса превью (ZonePreviewGrid).
+func get_preview_grid_node() -> MeshInstance3D:
+	return _preview_grid
+
+
 ## Узел цветного оверлея клеток превью (ZonePreviewCells).
 func get_preview_cells_node() -> MeshInstance3D:
 	return _preview_cells
 
 
-# --- Классификация клеток и объём раскопки ---
+# --- Классификация клеток штампа и объём ---
 
 ## Число рядов Z для глубины depth_rows в мире высотой size_z: min(depth, size.z)
-## (глубина клампится в 1..3, блок рядов обязан влезть в мир).
+## (устаревший API; глубина клампится в 1..3, блок рядов обязан влезть в мир).
 static func resolve_rows(depth_rows: int, size_z: int) -> int:
 	var world_z: int = maxi(1, size_z)
 	return clampi(clampi(depth_rows, DEPTH_MIN, DEPTH_MAX), 1, world_z)
 
 
-## Ряд Z начала блока раскопки (P1-1): блок из depth_rows рядов, начинающийся
-## у ряда hit_z (ряд клетки видимой поверхности / выделения), сдвигается внутрь
-## мира так, чтобы влезть целиком: z_start ∈ [0, max(0, size_z - resolve_rows)].
-## Один и тот же расчёт используют превью, классификация, get_volume_cells,
-## finish_selection и DigJobSystem.create_dig_job.
+## Ряд Z начала блока раскопки (устаревший API P1-1): блок из depth_rows рядов,
+## начинающийся у ряда hit_z, сдвигается внутрь мира так, чтобы влезть целиком:
+## z_start ∈ [0, max(0, size_z - resolve_rows)].
 static func resolve_z_start(hit_z: int, depth_rows: int, size_z: int) -> int:
 	var rows: int = resolve_rows(depth_rows, size_z)
 	return clampi(hit_z, 0, maxi(0, maxi(1, size_z) - rows))
 
 
-## Единый расчёт объёма раскопки (P1-1): прямоугольник rect (XY, клетки),
-## режим p_mode (высота от НИЖНЕЙ кромки rect.position.y), глубина p_depth
-## рядов Z, ряд-ориентир hit_z (клетка поверхности/выделения). Возвращает
-## Dictionary:
-##   "valid": bool — размер rect и depth корректны;
-##   "x_min"/"x_max"/"bottom"/"top" — клампы по миру (top — нижняя кромка +
-##        высота режима, без клампа по Y);
-##   "height": int — высота режима (воксели);
-##   "visible_height": int — высота с клампом по миру (размер превью-объёма);
-##   "z_start": int — ряд начала блока (resolve_z_start: блок depth рядов
-##        сдвигается внутрь мира, z_start + rows <= size.z);
-##   "rows": int — число рядов Z (resolve_rows);
-##   "cells": Array[Vector3i] — клетки объёма (только при include_cells).
-## X и нижняя кромка клампятся по миру; клетки выше мира остаются в списке
-## клеток (классификация — FORBIDDEN, граница уровня).
+## Устаревший расчёт объёма раскопки (прямоугольник XY × высота режима ×
+## depth рядов Z от hit_z). Используется get_volume_cells (совместимость API).
 func _resolve_volume(rect: Rect2i, p_mode: int, p_depth: int, hit_z: int = 0,
 		include_cells: bool = true) -> Dictionary:
 	var size: Vector3i = _world_size()
-	var mode_height: int = DigJob.get_mode_height(p_mode)
+	var mode_height: int = DigJob.get_mode_height(_normalize_mode(p_mode))
 	var volume: Dictionary = {
 		"valid": false,
 		"rect": rect,
@@ -493,50 +531,65 @@ func _resolve_volume(rect: Rect2i, p_mode: int, p_depth: int, hit_z: int = 0,
 	return volume
 
 
-## Клетки объёма из результата _resolve_volume (typed-копия, пусто при invalid).
-func _cells_of_volume(volume: Dictionary) -> Array[Vector3i]:
-	var result: Array[Vector3i] = []
-	if not bool(volume.get("valid", false)):
-		return result
-	var raw: Variant = volume.get("cells", [])
-	if raw is Array:
-		for item: Variant in (raw as Array):
-			if item is Vector3i:
-				result.append(item as Vector3i)
-	return result
-
-
-## Клетки объёма раскопки: прямоугольник XY rect (position = min XY, size =
-## ширина/высота в клетках), высота = высота режима p_mode от НИЖНЕЙ кромки
-## (rect.position.y) вверх, глубина p_depth рядов Z от ряда-ориентира z_start.
-## Блок рядов сдвигается внутрь мира: z_start = resolve_z_start(z_start,
-## p_depth, size.z) (P1-1: z_start..z_start+rows-1, а не обрезка по size.z).
-## X и нижняя кромка клампятся по миру; клетки выше мира остаются в списке
-## (классификация — FORBIDDEN, граница уровня). Пустой массив при неверных
-## depth/размере.
+## Устаревший API: клетки объёма раскопки (прямоугольник XY × высота режима ×
+## p_depth рядов Z). Для кистей используйте classify_cells(anchor, mode) /
+## get_stamp_cells(anchor, mode).
 func get_volume_cells(rect: Rect2i, p_mode: int, p_depth: int, z_start: int = 0) -> Array[Vector3i]:
-	return _cells_of_volume(_resolve_volume(rect, p_mode, p_depth, z_start, true))
+	return _typed_cells(_resolve_volume(rect, p_mode, p_depth, z_start, true).get("cells", []))
 
 
-## Классифицировать клетки объёма раскопки (rect, режим p_mode, глубина p_depth,
-## ряд-ориентир z_start; -1 — текущие mode/depth инструмента). Возвращает
-## Dictionary:
-##   "cells": Array[Vector3i] — все клетки объёма;
-##   "states": Dictionary (Vector3i → CellState),
+## Клетки внутреннего объёма штампа кисти (цель раскопки, без оболочки):
+## TUNNEL — 3×3×rows; пещеры — внутренний прямоугольник W×H × rows.
+func get_stamp_cells(anchor: Vector2i, p_mode: int = -1) -> Array[Vector3i]:
+	var use_mode: int = int(mode) if p_mode < 0 else int(_normalize_mode(p_mode))
+	var info: Dictionary = _analyze_stamp(anchor, use_mode)
+	return _typed_cells(info.get("interior_cells", []))
+
+
+## Классифицировать клетки штампа кисти с якорем anchor (клетка XY под
+## курсором) и режимом p_mode (-1 — текущий mode). Возвращает Dictionary:
+##   "anchor", "mode", "mode_name", "is_cave",
+##   "valid": bool — штамп можно поставить; "reason": "" | "not_ready" |
+##        "out_of_world" | "indestructible" | "already_dug" | "occupied" |
+##        "no_opening" | "no_cells",
+##   "width_cells"/"height_cells"/"brush_depth" — размеры кисти,
+##   "rows" — фактические ряды Z, "depth" = rows, "z_start" = 0,
+##   "x_min"/"x_max"/"y_min"/"y_max" — внутренний прямоугольник,
+##   "footprint_min"/"footprint_max" — габарит штампа с оболочкой,
+##   "rect" — Rect2i внутреннего прямоугольника,
+##   "cells" — все клетки штампа (внутренность + оболочка пещеры),
+##   "interior_cells", "shell_cells", "opening_cells", "write_shell_cells",
+##   "base_cells", "job_cells" — списки клеток,
+##   "states": Dictionary (Vector3i → CellState) по всем cells,
 ##   "colors": Dictionary (Vector3i → Color; только у не-AIR клеток),
-##   "materials": Dictionary (Vector3i → int ID материала / NO_MATERIAL вне мира),
-##   "accessible_cells" / "inaccessible_cells" / "forbidden_cells" / "air_cells",
-##   "counts": {"accessible", "inaccessible", "forbidden", "air"},
-##   "mode", "mode_name", "height_cells", "depth", "z_start" (фактический ряд
-##   начала блока после клампа), "rows", "rect".
-## Доступность (GREEN/YELLOW) — по WalkabilityGraph от текущих позиций гномов:
-## у клетки есть рабочая стоячая позиция, достижимая хотя бы от одного гнома.
-func classify_cells(rect: Rect2i, p_mode: int = -1, p_depth: int = -1,
-		z_start: int = 0) -> Dictionary:
-	var use_mode: int = int(mode) if p_mode < 0 else _normalize_mode(p_mode)
-	var use_depth: int = depth if p_depth < DEPTH_MIN else clampi(p_depth, DEPTH_MIN, DEPTH_MAX)
-	var volume: Dictionary = _resolve_volume(rect, use_mode, use_depth, z_start, true)
-	var cells: Array[Vector3i] = _cells_of_volume(volume)
+##   "materials": Dictionary (Vector3i → int ID материала / NO_MATERIAL),
+##   "accessible_cells"/"inaccessible_cells"/"forbidden_cells"/"air_cells",
+##   "counts": {"accessible","inaccessible","forbidden","air"}.
+## Правила цветов: штамп нельзя поставить (valid=false) → все клетки красные;
+## оболочка/основание пещеры (кроме проёмов) — красные; проёмы — AIR (без
+## подсветки); копаемые клетки задания (job_cells): доступные — зелёные,
+## недоступные — жёлтые; AIR — без подсветки; копаемые клетки, занятые
+## незавершённым заданием (тоннель) — красные.
+func classify_cells(anchor: Vector2i, p_mode: int = -1) -> Dictionary:
+	var use_mode: int = int(mode) if p_mode < 0 else int(_normalize_mode(p_mode))
+	var info: Dictionary = _analyze_stamp(anchor, use_mode)
+	var cells: Array[Vector3i] = _typed_cells(info.get("cells", []))
+	var interior: Array[Vector3i] = _typed_cells(info.get("interior_cells", []))
+	var shell: Array[Vector3i] = _typed_cells(info.get("shell_cells", []))
+	var openings: Array[Vector3i] = _typed_cells(info.get("opening_cells", []))
+	var write_shell: Array[Vector3i] = _typed_cells(info.get("write_shell_cells", []))
+	var base_cells: Array[Vector3i] = _typed_cells(info.get("base_cells", []))
+	var job_cells: Array[Vector3i] = _typed_cells(info.get("job_cells", []))
+	var valid: bool = bool(info.get("valid", false))
+	var opening_set: Dictionary = {}
+	for cell: Vector3i in openings:
+		opening_set[cell] = true
+	var job_set: Dictionary = {}
+	for cell: Vector3i in job_cells:
+		job_set[cell] = true
+	var shell_set: Dictionary = {}
+	for cell: Vector3i in shell:
+		shell_set[cell] = true
 	var adapter := _get_adapter()
 	var graph := _get_graph()
 	var reach_sets: Array[Dictionary] = _get_reachable_sets(graph)
@@ -553,18 +606,25 @@ func classify_cells(rect: Rect2i, p_mode: int = -1, p_depth: int = -1,
 			material = adapter.get_material(cell)
 		materials[cell] = material
 		var cell_state: CellState = CellState.FORBIDDEN
-		if adapter != null and _is_inside_world(cell):
-			if material == MaterialDefs.AIR:
-				cell_state = CellState.AIR
-			elif material == MaterialDefs.INDESTRUCTIBLE:
-				cell_state = CellState.FORBIDDEN
-			elif MaterialDefs.is_diggable(material):
-				if _is_cell_accessible(graph, reach_sets, cell):
-					cell_state = CellState.ACCESSIBLE
-				else:
-					cell_state = CellState.INACCESSIBLE
+		if not valid:
+			cell_state = CellState.FORBIDDEN
+		elif shell_set.has(cell) and not opening_set.has(cell):
+			# Оболочка/основание пещеры — неразрушимая порода.
+			cell_state = CellState.FORBIDDEN
+		elif opening_set.has(cell):
+			# Проём пещеры — остаётся AIR, без подсветки.
+			cell_state = CellState.AIR
+		elif job_set.has(cell):
+			if _is_cell_accessible(graph, reach_sets, cell):
+				cell_state = CellState.ACCESSIBLE
 			else:
-				cell_state = CellState.FORBIDDEN
+				cell_state = CellState.INACCESSIBLE
+		elif material == MaterialDefs.AIR:
+			cell_state = CellState.AIR
+		else:
+			# Копаемая клетка, но не в job (занята незавершённым заданием) или
+			# некопаемый материал — запрещено.
+			cell_state = CellState.FORBIDDEN
 		states[cell] = cell_state
 		match cell_state:
 			CellState.AIR:
@@ -584,15 +644,37 @@ func classify_cells(rect: Rect2i, p_mode: int = -1, p_depth: int = -1,
 		"forbidden": forbidden_cells.size(),
 		"air": air_cells.size(),
 	}
+	var w: int = int(info.get("width_cells", 0))
+	var h: int = int(info.get("height_cells", 0))
+	var x_min: int = int(info.get("x_min", 0))
+	var y_min: int = int(info.get("y_min", 0))
 	return {
-		"rect": rect,
+		"anchor": anchor,
+		"valid": valid,
+		"reason": String(info.get("reason", "")),
 		"mode": use_mode,
 		"mode_name": DigJob.get_mode_name(use_mode),
-		"height_cells": DigJob.get_mode_height(use_mode),
-		"depth": use_depth,
-		"z_start": int(volume.get("z_start", 0)),
-		"rows": int(volume.get("rows", 0)),
+		"is_cave": bool(info.get("is_cave", false)),
+		"width_cells": w,
+		"height_cells": h,
+		"brush_depth": int(info.get("brush_depth", 0)),
+		"depth": int(info.get("depth", 0)),
+		"rows": int(info.get("rows", 0)),
+		"z_start": int(info.get("z_start", 0)),
+		"x_min": x_min,
+		"x_max": int(info.get("x_max", 0)),
+		"y_min": y_min,
+		"y_max": int(info.get("y_max", 0)),
+		"footprint_min": info.get("footprint_min", Vector2i(x_min, y_min)),
+		"footprint_max": info.get("footprint_max", Vector2i(x_min + w - 1, y_min + h - 1)),
+		"rect": Rect2i(x_min, y_min, w, h),
 		"cells": cells,
+		"interior_cells": interior,
+		"shell_cells": shell,
+		"opening_cells": openings,
+		"write_shell_cells": write_shell,
+		"base_cells": base_cells,
+		"job_cells": job_cells,
 		"states": states,
 		"colors": colors,
 		"materials": materials,
@@ -629,6 +711,72 @@ func get_preview_materials() -> Dictionary:
 
 
 # --- Внутреннее: выделение и превью ---
+
+## Анализ штампа через DigJobSystem (при отсутствии узла — временный экземпляр
+## без адаптера: вернёт геометрию и reason = not_ready).
+func _analyze_stamp(anchor: Vector2i, mode_value: int) -> Dictionary:
+	var job_system := _get_job_system()
+	if job_system != null:
+		return job_system.analyze_stamp(anchor, mode_value)
+	var temp := DigJobSystem.new()
+	var info: Dictionary = temp.analyze_stamp(anchor, mode_value)
+	temp.free()
+	return info
+
+
+## Типизированная копия списка клеток из Dictionary.
+func _typed_cells(raw: Variant) -> Array[Vector3i]:
+	var result: Array[Vector3i] = []
+	if raw is Array:
+		for item: Variant in (raw as Array):
+			if item is Vector3i:
+				result.append(item as Vector3i)
+	return result
+
+
+## Поставить штампы при drag ЛКМ: первый штамп — в стартовый якорь (когда
+## курсор сместился на шаг штампа), далее — каждый раз, когда якорь отошёл от
+## последнего УСПЕШНОГО штампа на шаг; один якорь — один штамп (без дублей).
+## P2-1: шаг считается по габариту штампа с оболочкой (для пещер
+## (w+2)×(h+2)), иначе соседние пещеры перекрываются оболочкой и отклоняются.
+## _last_stamp_anchor сдвигается только при успешном штампе (job != null).
+func _maybe_stamp_during_drag(anchor: Vector2i) -> void:
+	var reference: Vector2i = _last_stamp_anchor
+	if reference == INVALID_CELL_XY:
+		reference = _start_cell
+	if anchor == reference or not _drag_step_reached(reference, anchor):
+		return
+	if _last_stamp_anchor == INVALID_CELL_XY and not _stamped_anchors.has(_start_cell):
+		# Первый шаг драга: сначала штамп в стартовом якоре.
+		var start_job: DigJob = _stamp_drag_anchor(_start_cell)
+		if start_job != null:
+			return
+	_stamp_drag_anchor(anchor)
+
+
+## Курсор при drag сместился от from к to не меньше чем на шаг штампа: для
+## тоннеля — 3×3 (внутренность), для пещер — footprint с оболочкой
+## (DigJob.get_footprint_size: (w+2)×(h+2)).
+func _drag_step_reached(from: Vector2i, to: Vector2i) -> bool:
+	var footprint: Vector2i = DigJob.get_footprint_size(int(mode))
+	var step_x: int = maxi(1, footprint.x)
+	var step_y: int = maxi(1, footprint.y)
+	return absi(to.x - from.x) >= step_x or absi(to.y - from.y) >= step_y
+
+
+## Поставить штамп в якорь в рамках текущего drag (без дублей). Возвращает
+## созданное задание (null — штамп запрещён/пуст); _last_stamp_anchor сдвигается
+## только при успешном штампе (P2-1).
+func _stamp_drag_anchor(anchor: Vector2i) -> DigJob:
+	if _stamped_jobs.has(anchor):
+		return _stamped_jobs[anchor] as DigJob
+	_stamped_anchors[anchor] = true
+	var job: DigJob = stamp_at(anchor)
+	_stamped_jobs[anchor] = job
+	if job != null:
+		_last_stamp_anchor = anchor
+	return job
+
 
 ## Клетка реальной поверхности под экранной точкой (Vector3i: x, y, z-ряд).
 ## Луч камеры → VoxelWorldAdapter.raycast_surface (наклон камеры + cutaway).
@@ -674,20 +822,17 @@ func _clamped_xy(cell: Vector3i) -> Vector2i:
 		clampi(cell.y, 0, size.y - 1))
 
 
+func _clamp_xy(cell: Vector2i) -> Vector2i:
+	var size: Vector3i = _world_size()
+	return Vector2i(
+		clampi(cell.x, 0, size.x - 1),
+		clampi(cell.y, 0, size.y - 1))
+
+
 func _is_inside_world(cell: Vector3i) -> bool:
 	var size: Vector3i = _world_size()
 	return cell.x >= 0 and cell.y >= 0 and cell.z >= 0 \
 		and cell.x < size.x and cell.y < size.y and cell.z < size.z
-
-
-## Нормализованный прямоугольник выделения [min, max] включительно → Rect2i
-## (position = min, size = max - min + 1). Пустой, если выделения нет.
-func _selection_rect() -> Rect2i:
-	if _start_cell == INVALID_CELL_XY or _end_cell == INVALID_CELL_XY:
-		return Rect2i()
-	var lo := Vector2i(mini(_start_cell.x, _end_cell.x), mini(_start_cell.y, _end_cell.y))
-	var hi := Vector2i(maxi(_start_cell.x, _end_cell.x), maxi(_start_cell.y, _end_cell.y))
-	return Rect2i(lo, hi - lo + Vector2i.ONE)
 
 
 func _update_hover(mouse_pos: Vector2) -> void:
@@ -699,20 +844,18 @@ func _update_hover(mouse_pos: Vector2) -> void:
 		_has_hover = false
 		return
 	_hover_cell = _clamped_xy(hit)
-	_hover_z = hit.z
 	_has_hover = true
 
 
-## Перестроить превью по текущему состоянию: выделение → прямоугольник × depth;
-## иначе клетка под курсором × depth; иначе скрыть. Плоскость Z — ряд клетки
-## поверхности (старта выделения / под курсором), высота — режим раскопки.
+## Перестроить превью по текущему состоянию: выделение → штамп в текущем якоре;
+## иначе якорь под курсором; иначе скрыть.
 func _refresh_preview() -> void:
 	if _preview == null:
 		return
-	if _selecting:
-		_show_preview(_selection_rect(), depth, _start_z)
+	if _selecting and _current_anchor != INVALID_CELL_XY:
+		_show_stamp_preview(_current_anchor)
 	elif _has_hover:
-		_show_preview(Rect2i(_hover_cell, Vector2i.ONE), depth, _hover_z)
+		_show_stamp_preview(_hover_cell)
 	else:
 		_hide_preview()
 
@@ -723,93 +866,110 @@ func _hide_preview() -> void:
 	_preview_grid.visible = false
 	_preview_cells.visible = false
 	_classification = {}
-	_shown_rect = Rect2i()
-	_shown_rows = -1
-	_shown_z_start = -1
+	_shown_anchor = INVALID_CELL_XY
 	_shown_mode = -1
-	_shown_height = -1
+	_shown_rows = -1
+	_shown_valid = false
 	_shown_graph_version = -2
+	_shown_occupancy_sig = 0
 	_shown_feet.clear()
 
 
-## Показать объём rect (клетки XY) × depth_rows (ряды Z) в плоскости ряда
-## hit_z. Высота объёма — высота текущего режима от нижней кромки rect
-## (кламп по миру). Блок рядов сдвигается внутрь мира так, чтобы не выходить
-## за z ∈ [0, size.z) — тот же расчёт _resolve_volume/resolve_z_start, что у
-## классификации и finish_selection (P1-1).
-## Ключ кеша превью включает ступни гномов (P2-1): при сдвиге гномов
-## достижимость клеток меняется — classification/цвета пересобираются.
-func _show_preview(rect: Rect2i, depth_rows: int, hit_z: int) -> void:
-	if rect.size.x <= 0 or rect.size.y <= 0:
-		_hide_preview()
+## Подпись занятости клеток незавершёнными заданиями (P2-6/P2-7a): меняется
+## при создании/отмене/завершении задания, разрушении клеток, резервах.
+## Входит в ключ кеша превью, чтобы отмена задания (X) без движения мыши
+## перестроила превью (красная сетка → зелёная и наоборот).
+func _occupancy_signature() -> int:
+	var job_system := _get_job_system()
+	if job_system == null:
+		return 0
+	var sig: int = 0
+	for job: DigJob in job_system.jobs:
+		if job == null or job.is_finished():
+			continue
+		sig = (sig * 31 + job.id * 7 + int(job.state) * 13 \
+			+ job.cells.size() * 17 + job.done_count * 19 \
+			+ job.cell_claims.size() * 23) & 0x7fffffff
+	return sig
+
+
+## Показать превью штампа кисти с якорем anchor: BoxMesh габаритов штампа
+## (зелёный/красный), каркас и цветные квады клеток. P2-6/P2-7a: ключ кеша
+## проверяется ДО classify_cells/analyze_stamp — (якорь, режим, версия графа,
+## подпись занятости клеток заданиями, ступни гномов). При попадании в кеш
+## классификация не пересчитывается (reason/valid/states выводятся из ключа).
+func _show_stamp_preview(anchor: Vector2i) -> void:
+	if _preview == null:
 		return
-	var volume: Dictionary = _resolve_volume(rect, int(mode), depth_rows, hit_z, false)
-	if not bool(volume.get("valid", false)):
-		_hide_preview()
-		return
-	var rows: int = int(volume.get("rows", 1))
-	var z_start: int = int(volume.get("z_start", 0))
-	var mode_height: int = int(volume.get("height", DigJob.get_mode_height(int(mode))))
-	var bottom: int = int(volume.get("bottom", 0))
-	var visible_height: int = int(volume.get("visible_height", 1))
 	var graph := _get_graph()
 	var graph_version: int = graph.version if graph != null else -1
-	# Текущие ступни гномов (в том же виде, в каком их использует
-	# _get_reachable_sets): смена позиций гномов → пересборка превью.
 	var feet: Array[Vector3i] = _reach_feet_cells(graph)
-	# Превью уже показано для этих же параметров — не перестраиваем.
+	var occupancy_sig: int = _occupancy_signature()
 	if _preview.visible and _preview_grid.visible and _preview_cells.visible \
-			and _shown_rect == rect and _shown_rows == rows and _shown_z_start == z_start \
-			and _shown_mode == int(mode) and _shown_height == mode_height \
-			and _shown_graph_version == graph_version and _shown_feet == feet:
+			and _shown_anchor == anchor and _shown_mode == int(mode) \
+			and _shown_graph_version == graph_version \
+			and _shown_occupancy_sig == occupancy_sig \
+			and _shown_feet == feet and not _classification.is_empty():
 		return
-	_shown_rect = rect
-	_shown_rows = rows
-	_shown_z_start = z_start
+	var classification: Dictionary = classify_cells(anchor, int(mode))
+	var reason: String = String(classification.get("reason", ""))
+	if reason == "not_ready":
+		_hide_preview()
+		return
+	var valid: bool = bool(classification.get("valid", false))
+	var rows: int = int(classification.get("rows", 1))
+	_shown_anchor = anchor
 	_shown_mode = int(mode)
-	_shown_height = mode_height
+	_shown_rows = rows
+	_shown_valid = valid
 	_shown_graph_version = graph_version
+	_shown_occupancy_sig = occupancy_sig
 	_shown_feet = feet
-	# Классификация клеток объёма: зелёный/жёлтый/красный.
-	var classification: Dictionary = classify_cells(rect, int(mode), rows, z_start)
 	_classification = classification
-	var width_m: float = float(rect.size.x) * VOXEL_SIZE
-	var height_m: float = float(visible_height) * VOXEL_SIZE
+	var fp_min: Vector2i = classification.get("footprint_min", Vector2i.ZERO)
+	var fp_max: Vector2i = classification.get("footprint_max", Vector2i.ZERO)
+	var width_cells: int = fp_max.x - fp_min.x + 1
+	var height_cells: int = fp_max.y - fp_min.y + 1
+	var width_m: float = float(width_cells) * VOXEL_SIZE
+	var height_m: float = float(height_cells) * VOXEL_SIZE
 	var depth_m: float = float(rows) * VOXEL_SIZE
-	# Полупрозрачный объём: BoxMesh единичного размера, масштаб = габариты,
-	# центр — середина объёма (Z от z_start·0.5 до z_start·0.5 + depth·0.5).
+	# Полупрозрачный объём: BoxMesh единичного размера, масштаб = габариты
+	# штампа, центр — середина объёма; сдвиг на 1 см к камере, чтобы объём был
+	# хорошо виден на фоне грунта с ортокамеры (наклон 30°).
 	_preview.scale = Vector3(width_m, height_m, depth_m)
 	_preview.global_position = Vector3(
-		(float(rect.position.x) + float(rect.size.x) * 0.5) * VOXEL_SIZE,
-		(float(bottom) + float(visible_height) * 0.5) * VOXEL_SIZE,
-		(float(z_start) + float(rows) * 0.5) * VOXEL_SIZE)
+		(float(fp_min.x) + float(width_cells) * 0.5) * VOXEL_SIZE,
+		(float(fp_min.y) + float(height_cells) * 0.5) * VOXEL_SIZE,
+		float(rows) * 0.5 * VOXEL_SIZE - 0.01)
+	_preview_material.albedo_color = preview_color if valid else preview_forbidden_color
+	_grid_material.albedo_color = grid_color if valid else grid_forbidden_color
 	_preview.visible = true
-	_rebuild_grid(rect, rows, z_start, bottom, visible_height)
+	_rebuild_grid(fp_min.x, fp_min.y, width_cells, height_cells, rows)
 	_preview_grid.visible = true
 	_rebuild_cells_overlay(classification)
 	_preview_cells.visible = true
 
 
-## Каркас превью: сетка клеток на передней грани z = z_start, контур каждого
-## ряда Z и 4 ребра вдоль Z (глубина читается как стопка рядов 0.5 м).
-func _rebuild_grid(rect: Rect2i, rows: int, z_start: int, bottom: int, height_cells: int) -> void:
+## Каркас превью штампа: сетка клеток на передней грани z = 0, контур каждого
+## ряда Z и 4 ребра вдоль Z.
+func _rebuild_grid(x0_cell: int, y0_cell: int, width_cells: int, height_cells: int,
+		rows: int) -> void:
 	_grid_mesh.clear_surfaces()
 	_grid_mesh.surface_begin(Mesh.PRIMITIVE_LINES, _grid_material)
-	var x0: float = float(rect.position.x) * VOXEL_SIZE
-	var y0: float = float(bottom) * VOXEL_SIZE
-	var x1: float = x0 + float(rect.size.x) * VOXEL_SIZE
+	var x0: float = float(x0_cell) * VOXEL_SIZE
+	var y0: float = float(y0_cell) * VOXEL_SIZE
+	var x1: float = x0 + float(width_cells) * VOXEL_SIZE
 	var y1: float = y0 + float(height_cells) * VOXEL_SIZE
-	var z0: float = float(z_start) * VOXEL_SIZE
-	var z1: float = z0 + float(rows) * VOXEL_SIZE
-	# Сетка клеток на передней грани (z = z_start): вертикали и горизонтали.
-	for ix in range(rect.size.x + 1):
+	var z0: float = 0.0
+	var z1: float = float(rows) * VOXEL_SIZE
+	# Сетка клеток на передней грани (z = 0): вертикали и горизонтали.
+	for ix in range(width_cells + 1):
 		var x: float = x0 + float(ix) * VOXEL_SIZE
 		_grid_line(Vector3(x, y0, z0), Vector3(x, y1, z0))
 	for iy in range(height_cells + 1):
 		var y: float = y0 + float(iy) * VOXEL_SIZE
 		_grid_line(Vector3(x0, y, z0), Vector3(x1, y, z0))
-	# Контур каждого ряда Z (z = (z_start + k)·0.5): стопка прямоугольников
-	# показывает глубину.
+	# Контур каждого ряда Z: стопка прямоугольников показывает глубину.
 	for k in range(rows + 1):
 		var z: float = z0 + float(k) * VOXEL_SIZE
 		_grid_line(Vector3(x0, y0, z), Vector3(x1, y0, z))
@@ -824,9 +984,10 @@ func _rebuild_grid(rect: Rect2i, rows: int, z_start: int, bottom: int, height_ce
 	_grid_mesh.surface_end()
 
 
-## Цветной оверлей клеток объёма: по кваду на переднюю грань каждой клетки
-## (зелёный — доступно, жёлтый — недоступно, красный — запрещено; AIR не
-## рисуется). Квад чуть смещён к камере (z < 0), чтобы не сливаться с грунтом.
+## Цветной оверлей клеток штампа: по кваду на переднюю грань каждой клетки
+## (зелёный — доступно и будет выкопано, жёлтый — недоступно, красный —
+## запрещено/оболочка; AIR не рисуется). Квад чуть смещён к камере (z < 0),
+## чтобы не сливаться с грунтом.
 func _rebuild_cells_overlay(classification: Dictionary) -> void:
 	_cells_mesh.clear_surfaces()
 	var colors: Dictionary = classification.get("colors", {})
@@ -928,7 +1089,7 @@ func _build_preview() -> void:
 
 ## Клетки ступней гномов, стоящих на узлах графа (порядок обхода сцены).
 ## Пусто — граф не построен / гномов нет. Используется и как ключ кеша
-## достижимости, и как часть ключа кеша превью (P2-1).
+## достижимости, и как часть ключа кеша превью.
 func _reach_feet_cells(graph: WalkabilityGraph) -> Array[Vector3i]:
 	var feet_cells: Array[Vector3i] = []
 	if graph == null or not graph.is_built():
@@ -942,8 +1103,8 @@ func _reach_feet_cells(graph: WalkabilityGraph) -> Array[Vector3i]:
 	return feet_cells
 
 
-## Достижимые множества узлов от стоячих позиций гномов (с кешем по версии
-## графа и клеткам ступней). Пустой массив — граф не построен / гномов нет.
+## Достижимые множества узлов от позиций гномов (с кешем по версии графа и
+## клеткам ступней). Пустой массив — граф не построен / гномов нет.
 func _get_reachable_sets(graph: WalkabilityGraph) -> Array[Dictionary]:
 	var empty: Array[Dictionary] = []
 	if graph == null or not graph.is_built():
@@ -959,8 +1120,9 @@ func _get_reachable_sets(graph: WalkabilityGraph) -> Array[Dictionary]:
 	return _reach_cache_sets
 
 
-## Доступна ли клетка для копания: есть рабочая стоячая позиция-сосед по X/Y
-## в том же z-ряду, достижимая от текущей позиции хотя бы одного гнома.
+## Доступна ли клетка для копания: есть рабочая позиция (стоячая или лазания)
+## из graph.get_work_positions(cell), достижимая от текущей позиции хотя бы
+## одного гнома.
 func _is_cell_accessible(graph: WalkabilityGraph, reach_sets: Array[Dictionary],
 		cell: Vector3i) -> bool:
 	if graph == null or not graph.is_built() or reach_sets.is_empty():
@@ -996,18 +1158,20 @@ func _get_graph() -> WalkabilityGraph:
 	return job_system.get_walkability_graph()
 
 
-## Нормализовать режим раскопки (недопустимое значение → TUNNEL).
+## Нормализовать режим-кисть (недопустимое значение → TUNNEL).
 func _normalize_mode(value: int) -> DigJob.Mode:
 	match value:
 		DigJob.Mode.SMALL_CAVE:
 			return DigJob.Mode.SMALL_CAVE
-		DigJob.Mode.BIG_CAVE:
-			return DigJob.Mode.BIG_CAVE
+		DigJob.Mode.MEDIUM_CAVE:
+			return DigJob.Mode.MEDIUM_CAVE
+		DigJob.Mode.LARGE_CAVE:
+			return DigJob.Mode.LARGE_CAVE
 		_:
 			return DigJob.Mode.TUNNEL
 
 
-## Обновить строку текущего режима в VoxelHUD (если HUD есть в сцене).
+## Обновить строку текущей кисти и подсветку тулбара в VoxelHUD (если HUD есть).
 func _update_hud_mode() -> void:
 	if _world == null:
 		return
@@ -1015,15 +1179,15 @@ func _update_hud_mode() -> void:
 	if hud == null:
 		return
 	hud.set_mode_text(get_mode_text())
+	hud.set_active_tool(get_mode_tool_id())
 
 
 # --- Внутреннее: сцена ---
 
 ## Курсор над панелью VoxelHUD: прямоугольники ВСЕХ панелей HUD (HintPanel,
-## ModePanel — VoxelHUD.is_point_over_hud(); панели имеют mouse_filter=IGNORE и
-## hovered-контролом не являются; прямоугольник работает и для синтетических
-## событий, и в headless) или любой hovered Control. P2-2: проверяются все
-## панели, а не только HintPanel.
+## ModePanel, ToolPanel — VoxelHUD.is_point_over_hud(); панели имеют
+## mouse_filter=IGNORE и hovered-контролом не являются; прямоугольник работает
+## и для синтетических событий, и в headless) или любой hovered Control.
 func _is_over_hud(mouse_pos: Vector2) -> bool:
 	var viewport := get_viewport()
 	if viewport == null:
@@ -1039,7 +1203,7 @@ func _is_over_hud(mouse_pos: Vector2) -> bool:
 	if voxel_hud != null:
 		return voxel_hud.is_point_over_hud(mouse_pos)
 	# Fallback для HUD без скрипта VoxelHUD: прямоугольники известных панелей.
-	for panel_name: String in ["HintPanel", "ModePanel"]:
+	for panel_name: String in ["HintPanel", "ModePanel", "ToolPanel"]:
 		var panel := hud.get_node_or_null(panel_name) as Control
 		if panel != null and panel.is_visible_in_tree() \
 				and panel.get_global_rect().has_point(mouse_pos):

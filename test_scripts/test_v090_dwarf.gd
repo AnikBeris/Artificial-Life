@@ -21,7 +21,7 @@ extends SceneTree
 ## Скрипт наследуется от SceneTree (механизм --script Godot 4.8). Физика гнома
 ## прогоняется вручную вызовами _physics_process (как в test_digging.gd).
 
-const VERSION: String = "0.10.0"
+const VERSION: String = "0.11.0"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
 
 const PHYSICS_DELTA: float = 1.0 / 60.0

@@ -10,7 +10,7 @@ extends SceneTree
 ##   c. DigJobSystem.create_dig_job: прямоугольник включительно, z = 0..depth-1,
 ##      только копаемые материалы (AIR и INDESTRUCTIBLE исключаются), клампы x/y,
 ##      depth вне 1..3 → null, пустая область / нет копаемых → null.
-##      Режим TUNNEL — высота 2 вокселя от нижней кромки (3×3×depth → 6/12/18).
+##      Режим TUNNEL — высота 3 вокселя от нижней кромки (3×3×depth → 9/18/27).
 ##   d. Реестр jobs; assign_job без дублей; второй гном на активное задание с
 ##      незанятыми клетками (workers < remaining); is_dwarf_free; get_available_job;
 ##      release_job; skip_job_for_dwarf; complete_job / cancel_job (+сигналы).
@@ -29,7 +29,7 @@ extends SceneTree
 ## Каждая проверка печатает "PASS: ..." / "FAIL: ... — ...".
 ## Итог: "TOTAL: N checks, M failed"; exit 0 при успехе, 1 при провале.
 
-const VERSION: String = "0.10.0"
+const VERSION: String = "0.11.0"
 const PATH_VOXEL_WORLD_TSCN: String = "res://scenes/world/voxel_world.tscn"
 const DIR_TEST_SCRIPTS: String = "res://test_scripts"
 const DIR_SCREENSHOTS: String = "D:/_ZСode_Project/Games/ArtificialLife/Screenshots/v%s" % [VERSION]
@@ -220,32 +220,32 @@ func _check_create_dig_job() -> void:
 		return
 	var jobs_before: int = _job_system.jobs.size()
 
-	# c.1: глубина 1, 2, 3 — з=0..depth-1, TUNNEL высота 2 → 6/12/18 клеток для 3×3×depth.
+	# c.1: глубина 1, 2, 3 — з=0..depth-1, TUNNEL высота 3 → 9/18/27 клеток для 3×3×depth.
 	# P2-4: предыдущее занятое задание отменяем перед созданием следующего на тех же клетках.
-	var job1: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 1)  # 3×2×1 = 6
+	var job1: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 1)  # 3×3×1 = 9
 	_job_system.cancel_job(job1)
-	var job2: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 2)  # 3×2×2 = 12
+	var job2: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 2)  # 3×3×2 = 18
 	_job_system.cancel_job(job2)
-	var job3: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 3)  # 3×2×3 = 18
+	var job3: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 3)  # 3×3×3 = 27
 	_job_system.cancel_job(job3)
-	var c1: bool = job1 != null and job1.get_total_count() == 6 \
-		and all_z(job1.cells, 0) and job1.height_cells == 2
-	var c2: bool = job2 != null and job2.get_total_count() == 12 \
-		and all_z_in(job2.cells, 0, 2) and job2.height_cells == 2
-	var c3: bool = job3 != null and job3.get_total_count() == 18 \
-		and all_z_in(job3.cells, 0, 3) and job3.height_cells == 2
+	var c1: bool = job1 != null and job1.get_total_count() == 9 \
+		and all_z(job1.cells, 0) and job1.height_cells == 3
+	var c2: bool = job2 != null and job2.get_total_count() == 18 \
+		and all_z_in(job2.cells, 0, 2) and job2.height_cells == 3
+	var c3: bool = job3 != null and job3.get_total_count() == 27 \
+		and all_z_in(job3.cells, 0, 3) and job3.height_cells == 3
 	var c1d: bool = c1 and all_cells_diggable(job1.cells)
 	var c2d: bool = c2 and all_cells_diggable(job2.cells)
 	var c3d: bool = c3 and all_cells_diggable(job3.cells)
 
-	# c.2: depth вне 1..3 → null.
+# c.2: depth вне 1..3 → null.
 	var j_depth0: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 0)
 	var j_depth4: DigJob = _job_system.create_dig_job(Vector2i(24, 44), Vector2i(26, 46), 4)
 	var c4: bool = j_depth0 == null and j_depth4 == null
 
-		# c.3: прямоугольник инклузивный, порядок углов не важен (переставлены).
+	# c.3: прямоугольник инклузивный, порядок углов не важен (переставлены).
 	var j_rev: DigJob = _job_system.create_dig_job(Vector2i(26, 46), Vector2i(24, 44), 1)
-	var c5: bool = j_rev != null and j_rev.get_total_count() == 6
+	var c5: bool = j_rev != null and j_rev.get_total_count() == 9
 
 	# c.4: кламп по миру (координаты за пределами) — задача создаётся, если есть копаемые.
 	# y=40..200 клэмпуется в y=40..95; под полом пещеры (y=40..47) — камень, копается.
@@ -263,11 +263,11 @@ func _check_create_dig_job() -> void:
 	var c8: bool = job_1h != null and job_1h.get_total_count() == 1 and job_1h.height_cells == 1
 
 	var ok: bool = c1d and c2d and c3d and c4 and c5 and c6 and c7 and c8
-	var details: String = "job1(6,z0,TUNNELh2,diggable)=%s job2(12,z0-1,diggable)=%s job3(18,z0-2,diggable)=%s depth0/4=null=%s reversed=%s clamped=%s cave-AIR=null=%s border-INDESTRUCTIBLE=null=%s height_cells=1→1セル=%s jobs_before=%s jobs_after=%s" % [
-		str(c1d), str(c2d), str(c3d), str(c4), str(c5), str(c6), str(j_air == null), str(j_border == null),
-		str(c8), str(jobs_before), str(_job_system.jobs.size())]
+	var details: String = "job1(9,z0,TUNNELh3,diggable)=%s job2(18,z0-1,diggable)=%s job3(27,z0-2,diggable)=%s depth0/4=null=%s reversed=%s clamped=%s cave-AIR=null=%s border-INDESTRUCTIBLE=null=%s height_cells=1→1セル=%s jobs_before=%s jobs_after=%s" % [
+	str(c1d), str(c2d), str(c3d), str(c4), str(c5), str(c6), str(j_air == null), str(j_border == null),
+	str(c8), str(jobs_before), str(_job_system.jobs.size())]
 	if ok:
-		_pass("DigJobSystem: create_dig_job — прямоугольник включительно, z=0..depth-1, только копаемые, клампы, depth вне 1..3 → null, пусто/нет копаемых → null, TUNNEL высота 2 (6/12/18), height_cells переопределение")
+		_pass("DigJobSystem: create_dig_job — прямоугольник включительно, z=0..depth-1, только копаемые, клампы, depth вне 1..3 → null, пусто/нет копаемых → null, TUNNEL высота 3 (9/18/27), height_cells переопределение")
 	else:
 		_fail("DigJobSystem: create_dig_job — границы, глубина, режим, копаемость, клампы", details)
 
@@ -324,15 +324,15 @@ func _check_multi_dwarf_claims() -> void:
 	if _job_system == null or _adapter == null:
 		_fail("Мульти-гномы/claims: все проверки", "DigJobSystem или адаптер не получены")
 		return
-	# Большая область: 3×3 клетки XY (x 24..26, y 47..47), глубина 1, TUNNEL высота 2.
-	# y=47 — камень под полом пещеры, достижимый; y=48 — AIR пещера (не копается).
-	# Итого: 3×1×1 = 3 копаемых клетки на z=0.
+		# Большая область: 3×3 клетки XY (x 24..26, y 47..47), глубина 1, TUNNEL высота 3
+		# (y 47..49). y=47 — камень под полом пещеры (копается); y=48,49 — AIR пещеры
+		# (не копаются). Итого: 3 копаемых клетки на z=0.
 	var job: DigJob = _job_system.create_dig_job(Vector2i(24, 47), Vector2i(26, 47), 1)
 	if job == null:
 		_fail("Мульти-гномы/claims: все проверки", "не удалось создать большую задачу")
 		return
 	var total: int = job.get_total_count()
-	var c_multi_job: bool = total == 3 and job.height_cells == 2
+	var c_multi_job: bool = total == 3 and job.height_cells == 3
 
 	# Гном 0 забирает задание, гном 1 может присоединиться (остаются незанятые клетки).
 	var r_assign0: bool = _job_system.assign_job(job, 0)
